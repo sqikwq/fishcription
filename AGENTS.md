@@ -9,7 +9,10 @@
 
 ## Konwencje projektu
 
-- Monorepo npm workspaces: `apps/server`, `apps/desktop`, `packages/crypto`, `packages/shared`.
-- TypeScript, Fastify + discord.js (backend), Electron + React 18 + Vite (klient).
-- i18n: `pl.json` / `en.json` (i18next).
-- Testy: Vitest (unit), Playwright (E2E).
+- Rust 2021 (Rust 1.88), pakiet `fishcryption`, binarka `fish` (`src/main.rs` + `src/lib.rs`).
+- Formatowanie: `cargo fmt`; lint: `cargo clippy --all-targets -- -D warnings` (musi przechodzić bez ostrzeżeń).
+- Testy: `cargo test` — unit testy w modułach, integracyjne w `tests/` (assert_cmd + tempfile). Testy CLI izolują środowisko przez `FISH_CONFIG_DIR`, `FISH_STATE_DIR`, `FISH_CLIPBOARD_FILE` (bez ustawiania globalnego env).
+- Ścieżki konfiguracji: `$FISH_CONFIG_DIR` → `$XDG_CONFIG_HOME/fish` → `~/.config/fish`; pliki `config.toml`, `identity.sec.asc`, `identity.pub.asc`, `contacts.toml`.
+- Ścieżki stanu: `$FISH_STATE_DIR` → `$XDG_STATE_HOME/fish` → `~/.local/state/fish`; pliki `outbox.json`, `inbox.json`, `seen.json`.
+- Schowek: abstrakcja `Clipboard`; `FISH_CLIPBOARD_FILE` wymusza backend plikowy (testy, środowiska bez X11/Wayland), inaczej `arboard`.
+- Nie commitować sekretów ani `target/` — patrz `.gitignore` (`*.sec.asc`, `*.key`, `.env`, `*.cipher`, `*.log`).

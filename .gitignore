@@ -1,0 +1,6 @@
+/target
+*.cipher
+.env
+*.sec.asc
+*.key
+*.log

@@ -1,0 +1,33 @@
+[package]
+name = "fishcryption"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "End-to-end PGP messaging from the terminal"
+
+[[bin]]
+name = "fish"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+directories = "6"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+rpassword = "7"
+base64 = "0.22"
+rand = "0.8"
+pgp = "0.22"
+zeroize = "1"
+hex = "0.4"
+sha2 = "0.11"
+chrono = "0.4"
+serde_json = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"

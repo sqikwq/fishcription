@@ -1,0 +1,253 @@
+//! Command line definition.
+//!
+//! Every command of the finished tool is declared here so `--help` output is
+//! complete from day one. Phases 2 and 3 fill in the bodies.
+// The argument structs below are only consumed by `clap` at the moment, so the
+// compiler cannot see the reads yet; the `allow` disappears with phase 2/3.
+#![allow(dead_code)]
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "fish",
+    version,
+    about = "Encrypt and decrypt PGP messages from the terminal",
+    long_about = "fish talks to a Discord channel through ciphertext and keeps PGP keys on \
+                  this device. Configuration lives in config.toml, runtime state in the \
+                  XDG state directory.",
+    propagate_version = true,
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Create the local identity (key pair and configuration)
+    Init(InitArgs),
+    /// Inspect and export your PGP key
+    Key {
+        #[command(subcommand)]
+        command: KeyCommands,
+    },
+    /// Manage the people you exchange messages with
+    Contacts {
+        #[command(subcommand)]
+        command: ContactsCommands,
+    },
+    /// Encrypt a message for a contact
+    Encrypt(EncryptArgs),
+    /// Decrypt a message from a contact
+    Decrypt(DecryptArgs),
+    /// Print the next queued incoming message
+    Next,
+    /// Show how many characters still fit in one message
+    Capacity(CapacityArgs),
+    /// Watch the inbox and print new messages
+    Watch(WatchArgs),
+    /// Check configuration, directories, clipboard and keys
+    Doctor,
+    /// Read and write configuration values
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
+    /// Print version information
+    Version,
+    /// Internal helper used to clear the clipboard after a delay
+    #[command(name = "_clear-clipboard", hide = true)]
+    ClearClipboard(ClearClipboardArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Name stored in the configuration (defaults to the system user name)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Overwrite an existing identity
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommands {
+    /// Print the key material
+    Show(KeyShowArgs),
+    /// Export the key in armored form
+    Export(KeyExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct KeyShowArgs {
+    /// Show the public key
+    #[arg(long, conflicts_with = "secret")]
+    pub public: bool,
+
+    /// Show the secret key
+    #[arg(long)]
+    pub secret: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct KeyExportArgs {
+    /// Export the public key instead of the secret key
+    #[arg(long)]
+    pub public: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContactsCommands {
+    /// Add a contact by name
+    Add(ContactsAddArgs),
+    /// List known contacts
+    List,
+    /// Remove a contact
+    Remove(ContactsRemoveArgs),
+    /// Mark a contact as trusted, optionally pinning a fingerprint
+    Trust(ContactsTrustArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ContactsAddArgs {
+    /// Contact name
+    pub name: String,
+
+    /// Public key: armored text, file path or fingerprint
+    #[arg(value_name = "KEY_OR_FILE")]
+    pub key_or_file: String,
+
+    /// Discord user id of the contact
+    #[arg(long, value_name = "ID")]
+    pub discord_id: Option<String>,
+
+    /// Replace an existing contact without asking
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ContactsRemoveArgs {
+    /// Contact name
+    pub name: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ContactsTrustArgs {
+    /// Contact name
+    pub name: String,
+
+    /// Expected fingerprint; refuses to trust when it does not match
+    #[arg(long, value_name = "FP")]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct EncryptArgs {
+    /// Message text; read from stdin when omitted
+    pub text: Option<String>,
+
+    /// Encrypt for this contact only
+    #[arg(short = 't', long = "to", value_name = "NAME")]
+    pub to: Option<String>,
+
+    /// Do not sign the message
+    #[arg(long, conflicts_with = "sign")]
+    pub no_sign: bool,
+
+    /// Sign the message even when signing is disabled in the configuration
+    #[arg(long)]
+    pub sign: bool,
+
+    /// Do not copy the ciphertext to the clipboard
+    #[arg(long)]
+    pub no_copy: bool,
+
+    /// Never split the output, even when it exceeds the size limit
+    #[arg(long)]
+    pub no_split: bool,
+
+    /// Override the maximum number of characters per message
+    #[arg(long, value_name = "N")]
+    pub max: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct DecryptArgs {
+    /// Ciphertext; read from stdin when omitted
+    pub text: Option<String>,
+
+    /// Do not copy the plaintext to the clipboard
+    #[arg(long)]
+    pub no_copy: bool,
+
+    /// Skip signature verification
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// Accept signatures from keys that are not in the contact list
+    #[arg(long)]
+    pub allow_unknown_signer: bool,
+
+    /// Print the plaintext even when it was copied to the clipboard
+    #[arg(long)]
+    pub print: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CapacityArgs {
+    /// Measure for this contact only
+    #[arg(short = 't', long = "to", value_name = "NAME")]
+    pub to: Option<String>,
+
+    /// Assume the message will be signed
+    #[arg(long, conflicts_with = "no_sign")]
+    pub sign: bool,
+
+    /// Assume the message will not be signed
+    #[arg(long)]
+    pub no_sign: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// Polling interval in milliseconds
+    #[arg(long, value_name = "N", default_value_t = 1000)]
+    pub interval_ms: u64,
+
+    /// Process the current inbox once and exit
+    #[arg(long)]
+    pub once: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommands {
+    /// Print a single value
+    Get {
+        /// Dot-separated key, e.g. security.sign_by_default
+        key: String,
+    },
+    /// Write a single value
+    Set {
+        /// Dot-separated key, e.g. security.sign_by_default
+        key: String,
+        /// New value; parsed using the type of the current value
+        value: String,
+    },
+    /// Print the whole configuration as TOML
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct ClearClipboardArgs {
+    /// Hash of the clipboard content that should be cleared
+    #[arg(long, value_name = "HASH")]
+    pub hash: String,
+
+    /// Delay in seconds
+    #[arg(long, value_name = "SECS")]
+    pub secs: u64,
+}
