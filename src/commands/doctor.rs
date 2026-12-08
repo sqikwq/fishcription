@@ -175,7 +175,7 @@ fn check_identity_key(label: &'static str, path: Result<PathBuf>, secret: bool) 
             Status::Warn,
             label,
             format!(
-                "{} is missing; `fish init` is not implemented yet",
+                "{} is missing; run `fish init` to create it",
                 path.display()
             ),
         );

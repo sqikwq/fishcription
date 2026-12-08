@@ -17,8 +17,67 @@ pub enum Error {
     #[error("cannot parse configuration file: {0}")]
     InvalidConfigFile(String),
 
+    #[error("cannot parse contacts file: {0}")]
+    InvalidContactsFile(String),
+
     #[error("clipboard is not available: {0}")]
     ClipboardUnavailable(String),
+
+    #[error("no identity found; run `fish init` to create one")]
+    NoIdentity,
+
+    #[error("an identity already exists; use `fish init --force` to replace it")]
+    IdentityExists,
+
+    #[error("cannot generate key material: {0}")]
+    KeyGeneration(String),
+
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
+
+    #[error(
+        "refusing to import a private key; contacts only accept public keys \
+         (use `fish key export --public` to share a public key)"
+    )]
+    PrivateKeyRejected,
+
+    #[error("the key has no encryption-capable subkey; it cannot be used as a recipient")]
+    NoEncryptionSubkey,
+
+    #[error("unknown contact `{0}`")]
+    UnknownContact(String),
+
+    #[error("contact `{0}` already exists; use --force to replace it")]
+    ContactExists(String),
+
+    #[error("fingerprint mismatch: expected {expected}, got {actual}")]
+    FingerprintMismatch { expected: String, actual: String },
+
+    #[error("invalid envelope: {0}")]
+    InvalidEnvelope(String),
+
+    #[error(
+        "message limit of {max_chars} characters is too small to split messages; \
+         use at least {minimum}"
+    )]
+    MessageTooSmall { max_chars: usize, minimum: usize },
+
+    #[error(
+        "encrypted message needs {len} characters but splitting is disabled \
+         (limit is {max_chars})"
+    )]
+    MessageTooLarge { len: usize, max_chars: usize },
+
+    #[error(
+        "cannot decrypt message: wrong passphrase or the message is not encrypted to your key"
+    )]
+    WrongPassphrase,
+
+    #[error("passphrases do not match")]
+    PassphraseMismatch,
+
+    #[error("invalid ciphertext: {0}")]
+    InvalidCiphertext(String),
 
     #[error("`{0}` is not implemented yet")]
     NotImplemented(&'static str),

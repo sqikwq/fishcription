@@ -1,7 +1,10 @@
 //! Command implementations.
 
 pub mod config;
+pub mod contacts;
 pub mod doctor;
+pub mod init;
+pub mod keys;
 pub mod stubs;
 
 use anyhow::Result;
@@ -20,17 +23,26 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             println!("fish {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        Commands::Init { .. } => Err(stubs::not_implemented("init")),
-        Commands::Key { command } => Err(stubs::not_implemented(match command {
-            KeyCommands::Show { .. } => "key show",
-            KeyCommands::Export { .. } => "key export",
-        })),
-        Commands::Contacts { command } => Err(stubs::not_implemented(match command {
-            ContactsCommands::Add { .. } => "contacts add",
-            ContactsCommands::List => "contacts list",
-            ContactsCommands::Remove { .. } => "contacts remove",
-            ContactsCommands::Trust { .. } => "contacts trust",
-        })),
+        Commands::Init(args) => {
+            init::run(args)?;
+            Ok(0)
+        }
+        Commands::Key { command } => {
+            match command {
+                KeyCommands::Show(args) => keys::show(args)?,
+                KeyCommands::Export(args) => keys::export(args)?,
+            }
+            Ok(0)
+        }
+        Commands::Contacts { command } => {
+            match command {
+                ContactsCommands::Add(args) => contacts::add(args)?,
+                ContactsCommands::List => contacts::list()?,
+                ContactsCommands::Remove(args) => contacts::remove(args)?,
+                ContactsCommands::Trust(args) => contacts::trust(args)?,
+            }
+            Ok(0)
+        }
         Commands::Encrypt { .. } => Err(stubs::not_implemented("encrypt")),
         Commands::Decrypt { .. } => Err(stubs::not_implemented("decrypt")),
         Commands::Next => Err(stubs::not_implemented("next")),

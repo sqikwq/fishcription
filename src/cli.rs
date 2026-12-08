@@ -1,10 +1,7 @@
 //! Command line definition.
 //!
 //! Every command of the finished tool is declared here so `--help` output is
-//! complete from day one. Phases 2 and 3 fill in the bodies.
-// The argument structs below are only consumed by `clap` at the moment, so the
-// compiler cannot see the reads yet; the `allow` disappears with phase 2/3.
-#![allow(dead_code)]
+//! complete from day one. Phase 3 fills in the remaining bodies.
 
 use clap::{Args, Parser, Subcommand};
 
@@ -145,6 +142,10 @@ pub struct ContactsTrustArgs {
     pub fingerprint: Option<String>,
 }
 
+// The five structs below belong to commands implemented in phase 3; until
+// their bodies read the fields, mark them explicitly instead of silencing the
+// lint for the whole module.
+#[allow(dead_code)]
 #[derive(Debug, Args)]
 pub struct EncryptArgs {
     /// Message text; read from stdin when omitted
@@ -175,6 +176,7 @@ pub struct EncryptArgs {
     pub max: Option<u64>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Args)]
 pub struct DecryptArgs {
     /// Ciphertext; read from stdin when omitted
@@ -197,6 +199,7 @@ pub struct DecryptArgs {
     pub print: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Args)]
 pub struct CapacityArgs {
     /// Measure for this contact only
@@ -212,6 +215,7 @@ pub struct CapacityArgs {
     pub no_sign: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Args)]
 pub struct WatchArgs {
     /// Polling interval in milliseconds
@@ -241,6 +245,7 @@ pub enum ConfigCommands {
     List,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Args)]
 pub struct ClearClipboardArgs {
     /// Hash of the clipboard content that should be cleared
