@@ -51,13 +51,34 @@ impl User {
         self.fish().args(args).output().expect("run fish")
     }
 
-    pub fn init(&self, name: &str) {
+    /// A plain `std::process::Command` for tests that spawn concurrently.
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("fish"));
+        command
+            .env("FISH_CONFIG_DIR", &self.config_dir)
+            .env("FISH_STATE_DIR", &self.state_dir)
+            .env("FISH_CLIPBOARD_FILE", &self.clipboard_file)
+            .env("FISH_PASSPHRASE", "test-passphrase")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME");
+        command
+    }
+
+    /// Creates the identity and returns its formatted fingerprint.
+    pub fn init(&self, name: &str) -> String {
         let output = self.run(&["init", "--name", name]);
         assert!(
             output.status.success(),
             "init {name} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .lines()
+            .find_map(|line| line.strip_prefix("Fingerprint: "))
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
     }
 
     pub fn public_key(&self) -> String {

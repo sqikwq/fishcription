@@ -131,8 +131,7 @@ impl Config {
             }
         }
         let text = self.to_toml()?;
-        fs::write(path, text)
-            .with_context(|| format!("cannot write configuration {}", path.display()))
+        paths::write_private_file(path, text.as_bytes())
     }
 
     /// Renders the full configuration as pretty TOML (used by `config list`).

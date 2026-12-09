@@ -264,3 +264,23 @@ fn encrypt_requires_an_identity() {
         .code(1)
         .stderr(predicate::str::contains("no identity"));
 }
+
+#[test]
+fn secret_key_output_warns_and_does_not_prompt() {
+    let env = TestEnv::new();
+    env.init();
+
+    // No passphrase is needed just to print the protected secret key, and both
+    // commands warn about sharing it.
+    env.fish()
+        .args(["key", "export"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("never share it"));
+
+    env.fish()
+        .args(["key", "show", "--secret"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("never share it"));
+}

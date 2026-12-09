@@ -15,7 +15,7 @@ use crate::crypto::encrypt_raw;
 use crate::crypto::envelope::PREFIX_SINGLE;
 
 /// Upper bound probed by the search; longer messages would need splitting.
-const MAX_PROBE: usize = 8192;
+pub const MAX_PROBE: usize = 8192;
 
 /// Safety margin in characters. Public-key encryption adds a variable number
 /// of MPI bytes (leading zero bytes are stripped), so the exact ciphertext

@@ -14,28 +14,47 @@ pub fn run(args: DecryptArgs) -> Result<()> {
     let input = common::read_ciphertext_input(args.text.clone())?;
     let scanned = common::scan_envelopes(&input);
 
-    if scanned.singles.len() > 1 {
+    // A pasted message must be unambiguous: several single messages, or a mix of
+    // a single message and split parts, cannot be decrypted in one go.
+    if scanned.singles.len() > 1 || (!scanned.singles.is_empty() && !scanned.parts.is_empty()) {
         return Err(Error::AmbiguousCiphertext.into());
     }
 
-    let ciphertext = if let Some(ciphertext) = scanned.singles.first() {
-        ciphertext.clone()
+    let (ciphertext, from_inbox) = if let Some(ciphertext) = scanned.singles.first() {
+        (ciphertext.clone(), false)
     } else if !scanned.parts.is_empty() {
         match common::deposit_parts(&scanned.parts)? {
-            Deposit::Complete(ciphertext) => ciphertext,
+            Deposit::Complete(ciphertext) => (ciphertext, true),
             Deposit::Stored { index, have, total } => {
                 eprintln!("stored part {index}/{total} (have {have}/{total})");
                 return Ok(());
             }
         }
-    } else {
+    } else if input.trim().is_empty() {
         return Err(Error::NoCiphertext.into());
+    } else {
+        return Err(Error::NoEnvelope.into());
     };
 
     let config = Config::load()?;
     let identity = Identity::load()?;
     let passphrase = resolve_passphrase("Passphrase: ", false)?;
-    let decrypted = decrypt(&ciphertext, &identity, &passphrase)?;
+
+    let decrypted = match decrypt(&ciphertext, &identity, &passphrase) {
+        Ok(decrypted) => decrypted,
+        Err(err) => {
+            if from_inbox {
+                eprintln!("the collected parts are kept; fix the input and retry");
+            }
+            return Err(err);
+        }
+    };
+
+    // Reassembly succeeded, so the pending inbox entry can be removed even if
+    // the signature policy rejects the message afterwards.
+    if from_inbox {
+        common::clear_inbox()?;
+    }
 
     if !args.no_verify {
         check_signature(&decrypted, &config, args.allow_unknown_signer)?;
@@ -50,6 +69,12 @@ fn check_signature(
     config: &Config,
     allow_unknown_signer: bool,
 ) -> Result<()> {
+    // Tampering is never acceptable: `--allow-unknown-signer` only relaxes the
+    // "key not in the contact list" case.
+    if decrypted.signature_invalid {
+        return Err(Error::InvalidSignature.into());
+    }
+
     match &decrypted.signer {
         None => {
             if config.security.require_known_signer {
@@ -80,42 +105,45 @@ fn check_signature(
     }
 }
 
-/// Prints the plaintext or copies it to the clipboard (with auto-clear).
+/// Prints the plaintext and/or copies it to the clipboard (with auto-clear).
+///
+/// `--print` only forces stdout; it does not disable copying. When copying is
+/// enabled and succeeds the plaintext does not have to appear on stdout, but it
+/// still does when `--print` was given.
 fn deliver(text: &str, config: &Config, args: &DecryptArgs) -> Result<()> {
-    let copy = !args.print && !args.no_copy && config.clipboard.copy_after_decrypt;
-    if !copy || text.is_empty() {
-        println!("{text}");
-        return Ok(());
-    }
+    let copy = !args.no_copy && config.clipboard.copy_after_decrypt && !text.is_empty();
+    let mut copied = false;
 
-    match clipboard::detect() {
-        Ok(clipboard) => match clipboard.set(text) {
-            Ok(()) => {
-                eprintln!(
-                    "Decrypted {} characters and copied to clipboard.",
-                    text.chars().count()
-                );
-                let secs = config.clipboard.clear_after_secs;
-                if secs > 0 {
-                    match common::spawn_clear(&common::sha256_hex(text.as_bytes()), secs) {
-                        Ok(()) => eprintln!("Clipboard will be cleared in {secs}s."),
-                        Err(err) => {
-                            eprintln!("warning: cannot schedule clipboard clearing: {err:#}")
+    if copy {
+        match clipboard::detect() {
+            Ok(clipboard) => match clipboard.set(text) {
+                Ok(()) => {
+                    copied = true;
+                    eprintln!(
+                        "Decrypted {} characters and copied to clipboard.",
+                        text.chars().count()
+                    );
+                    let secs = config.clipboard.clear_after_secs;
+                    if secs > 0 {
+                        match common::spawn_clear(&common::sha256_hex(text.as_bytes()), secs) {
+                            Ok(_) => eprintln!("Clipboard will be cleared in {secs}s."),
+                            Err(err) => {
+                                eprintln!("warning: cannot schedule clipboard clearing: {err:#}")
+                            }
                         }
                     }
                 }
-                Ok(())
-            }
-            Err(err) => {
-                eprintln!("warning: cannot copy to the clipboard: {err:#}");
-                println!("{text}");
-                Ok(())
-            }
-        },
-        Err(err) => {
-            eprintln!("warning: clipboard is not available: {err:#}");
-            println!("{text}");
-            Ok(())
+                Err(err) => eprintln!("warning: cannot copy to the clipboard: {err:#}"),
+            },
+            Err(err) => eprintln!("warning: clipboard is not available: {err:#}"),
         }
     }
+
+    if args.print || !copied {
+        // Exact bytes: no added newline, so `fish decrypt --print TOKEN | cmp`
+        // round-trips the original message.
+        print!("{text}");
+    }
+
+    Ok(())
 }

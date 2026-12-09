@@ -57,6 +57,10 @@ pub struct Decrypted {
     /// True when the signature is cryptographically valid and the signing key
     /// is known (own identity or a contact).
     pub verified: bool,
+    /// True when a signature claims to come from a known key but does not
+    /// verify. This is tampering, not an unknown key, and must never be accepted
+    /// through an "allow unknown signer" option.
+    pub signature_invalid: bool,
 }
 
 /// Encrypts `plaintext` for `recipient`, optionally signing it.
@@ -98,36 +102,49 @@ pub fn encrypt_auto(
     signer: Option<(&SignedSecretKey, &Password)>,
     policy: &EncryptPolicy,
 ) -> Result<EncryptOutcome> {
+    encrypt_with(plaintext, recipient, signer, policy, false)
+}
+
+/// Like [`encrypt_auto`], but always produces a multi-part envelope with at
+/// least two parts (`split.mode = "always"`).
+pub fn encrypt_forced(
+    plaintext: &str,
+    recipient: &SignedPublicKey,
+    signer: Option<(&SignedSecretKey, &Password)>,
+    policy: &EncryptPolicy,
+) -> Result<EncryptOutcome> {
+    encrypt_with(plaintext, recipient, signer, policy, true)
+}
+
+fn encrypt_with(
+    plaintext: &str,
+    recipient: &SignedPublicKey,
+    signer: Option<(&SignedSecretKey, &Password)>,
+    policy: &EncryptPolicy,
+    forced_split: bool,
+) -> Result<EncryptOutcome> {
     let signed_cipher = match signer {
         Some(signer) if policy.sign => Some(encrypt_raw(plaintext, recipient, Some(signer))?),
         _ => None,
     };
     let unsigned_cipher = encrypt_raw(plaintext, recipient, None)?;
 
-    let signed_envelope = signed_cipher
-        .as_deref()
-        .map(|cipher| Envelope::single(cipher, policy.max_chars))
-        .transpose()?;
-    let unsigned_envelope = Envelope::single(&unsigned_cipher, policy.max_chars)?;
-
-    let (envelope, signed) = match signed_envelope {
-        Some(signed_envelope) => {
-            if !signed_envelope.is_split() {
-                (signed_envelope, true)
-            } else if !unsigned_envelope.is_split() {
-                (unsigned_envelope, false)
-            } else if signed_envelope.part_count() <= unsigned_envelope.part_count() {
-                (signed_envelope, true)
-            } else {
-                (unsigned_envelope, false)
-            }
+    let build = |ciphertext: &[u8]| {
+        if forced_split {
+            Envelope::forced_split(ciphertext, policy.max_chars)
+        } else {
+            Envelope::single(ciphertext, policy.max_chars)
         }
-        None => (unsigned_envelope, false),
     };
+
+    let signed_envelope = signed_cipher.as_deref().map(build).transpose()?;
+    let unsigned_envelope = build(&unsigned_cipher)?;
+
+    let (envelope, signed) = choose_envelope(signed_envelope, unsigned_envelope);
 
     if envelope.is_split() && !policy.allow_split {
         return Err(Error::MessageTooLarge {
-            len: envelope.len(),
+            len: envelope.wire_len(),
             max_chars: policy.max_chars,
         }
         .into());
@@ -147,6 +164,15 @@ pub fn encrypt_auto(
     })
 }
 
+/// Picks the signed variant when it needs no more parts than the unsigned one;
+/// a tie keeps the signature.
+fn choose_envelope(signed: Option<Envelope>, unsigned: Envelope) -> (Envelope, bool) {
+    match signed {
+        Some(signed) if signed.part_count() <= unsigned.part_count() => (signed, true),
+        _ => (unsigned, false),
+    }
+}
+
 /// Decrypts `ciphertext` with the local identity and checks signatures.
 ///
 /// Signature policy is only reported, not enforced: the CLI layer decides
@@ -155,9 +181,16 @@ pub fn decrypt(ciphertext: &[u8], identity: &Identity, passphrase: &Password) ->
     let message = Message::from_bytes(ciphertext)
         .map_err(|err| Error::InvalidCiphertext(format!("cannot parse message: {err}")))?;
 
-    let mut message = message
-        .decrypt(passphrase, identity.secret_key())
-        .map_err(|_| Error::WrongPassphrase)?;
+    // Messages produced by `fish` are always encrypted, but accepting a signed
+    // (unencrypted) OpenPGP message lets the signature checks below report
+    // tampering instead of failing with a misleading passphrase error.
+    let mut message = if message.is_encrypted() {
+        message
+            .decrypt(passphrase, identity.secret_key())
+            .map_err(|_| Error::WrongPassphrase)?
+    } else {
+        message
+    };
 
     while message.is_compressed() {
         message = message
@@ -182,25 +215,40 @@ pub fn decrypt(ciphertext: &[u8], identity: &Identity, passphrase: &Password) ->
         Vec::new()
     };
 
-    let valid_fingerprint = results.iter().find_map(|result| match result {
-        VerificationResult::Valid(signature) => signature
-            .issuer_fingerprint()
-            .first()
-            .map(|fingerprint| normalize_fingerprint(&fingerprint.to_string())),
-        VerificationResult::Invalid => None,
-    });
+    let valid_fingerprints: Vec<String> = results
+        .iter()
+        .filter_map(|result| match result {
+            VerificationResult::Valid(signature) => signature
+                .issuer_fingerprint()
+                .first()
+                .map(|fingerprint| normalize_fingerprint(&fingerprint.to_string())),
+            VerificationResult::Invalid => None,
+        })
+        .collect();
 
     let text = String::from_utf8(data)
         .map_err(|_| Error::InvalidCiphertext("the plaintext is not valid UTF-8".into()))?;
 
-    let fingerprint = valid_fingerprint
-        .clone()
+    // A signature that names a key we know but fails verification is tampering,
+    // not an unknown signer. Report it explicitly so the CLI can never accept it
+    // through `--allow-unknown-signer`.
+    let signature_invalid = signatures.iter().any(|fingerprint| {
+        candidates
+            .iter()
+            .any(|entry| entry.fingerprint == *fingerprint)
+            && !valid_fingerprints.contains(fingerprint)
+    });
+
+    let fingerprint = valid_fingerprints
+        .first()
+        .cloned()
         .or_else(|| signatures.first().cloned());
     let Some(fingerprint) = fingerprint else {
         return Ok(Decrypted {
             text,
             signer: None,
             verified: false,
+            signature_invalid,
         });
     };
 
@@ -208,17 +256,19 @@ pub fn decrypt(ciphertext: &[u8], identity: &Identity, passphrase: &Password) ->
         .iter()
         .find(|entry| entry.fingerprint == fingerprint);
 
-    let verified = valid_fingerprint.is_some() && known.is_some();
+    let verified = valid_fingerprints.contains(&fingerprint) && known.is_some();
     let signer = Some(SignerInfo {
         fingerprint: fingerprint.clone(),
         contact_name: known.and_then(|entry| entry.contact_name.clone()),
-        trusted: known.is_some_and(|entry| entry.trusted),
+        // Only a verified signature may be trusted.
+        trusted: verified && known.is_some_and(|entry| entry.trusted),
     });
 
     Ok(Decrypted {
         text,
         signer,
         verified,
+        signature_invalid,
     })
 }
 
@@ -397,5 +447,74 @@ mod tests {
             error.downcast_ref::<Error>(),
             Some(Error::InvalidCiphertext(_))
         ));
+    }
+
+    /// Builds a signed but unencrypted OpenPGP message. Such a message can be
+    /// tampered with at the literal-data level while keeping the signature
+    /// packet, which is exactly the "known key but invalid signature" case.
+    fn signed_message(identity: &Identity, text: &str) -> Vec<u8> {
+        let mut rng = rand::thread_rng();
+        let mut builder = MessageBuilder::from_bytes("message", text.as_bytes().to_vec());
+        let unlock = Password::from("secret".to_string());
+        builder.sign(
+            &identity.secret_key().primary_key,
+            unlock,
+            HashAlgorithm::Sha256,
+        );
+        builder.to_vec(&mut rng).expect("build signed message")
+    }
+
+    #[test]
+    fn tampered_signature_is_flagged_as_invalid() {
+        let identity = identity();
+        let text = "the quick brown fox jumps over the lazy dog";
+        let mut message = signed_message(&identity, text);
+
+        let needle = text.as_bytes();
+        let position = message
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("literal data present");
+        message[position] ^= 0x01;
+
+        let decrypted = decrypt(&message, &identity, &Password::from("secret".to_string()))
+            .expect("the message still decrypts");
+        assert!(decrypted.signature_invalid, "tampering must be detected");
+        assert!(!decrypted.verified);
+        let signer = decrypted.signer.expect("issuer fingerprint is known");
+        assert!(!signer.trusted, "an invalid signature is never trusted");
+    }
+
+    #[test]
+    fn signed_message_is_not_flagged_as_invalid() {
+        let identity = identity();
+        let message = signed_message(&identity, "intact");
+        let decrypted =
+            decrypt(&message, &identity, &Password::from("secret".to_string())).expect("decrypt");
+        assert!(!decrypted.signature_invalid);
+        assert!(decrypted.verified);
+    }
+
+    #[test]
+    fn forced_split_chooses_the_variant_with_fewer_parts() {
+        // With max_chars = 100 the unsigned payload needs two parts while the
+        // signed one (more bytes) needs three.
+        let unsigned = Envelope::forced_split(&[0u8; 60], 100).expect("unsigned");
+        let signed = Envelope::forced_split(&[0u8; 120], 100).expect("signed");
+        assert!(signed.part_count() > unsigned.part_count());
+
+        let (chosen, kept_signature) = choose_envelope(Some(signed), unsigned);
+        assert!(!kept_signature);
+        assert_eq!(chosen.part_count(), 2);
+
+        // A tie keeps the signature.
+        let unsigned = Envelope::forced_split(&[0u8; 120], 100).expect("unsigned");
+        let signed = Envelope::forced_split(&[0u8; 130], 100).expect("signed");
+        assert_eq!(signed.part_count(), unsigned.part_count());
+        let expected_parts = signed.part_count();
+
+        let (chosen, kept_signature) = choose_envelope(Some(signed), unsigned);
+        assert!(kept_signature);
+        assert_eq!(chosen.part_count(), expected_parts);
     }
 }

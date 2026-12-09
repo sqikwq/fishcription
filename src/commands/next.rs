@@ -5,6 +5,10 @@ use anyhow::Result;
 use super::common;
 
 pub fn run() -> Result<()> {
+    // Hold the lock across load-modify-save so two concurrent `next` calls can
+    // never hand out the same part.
+    let _lock = common::StateLock::acquire()?;
+
     let Some(mut outbox) = common::load_outbox()? else {
         eprintln!("no queued parts");
         return Ok(());

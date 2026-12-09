@@ -1,23 +1,30 @@
 //! Helpers shared by the message commands: input reading, recipient selection,
 //! clipboard copying with auto-clear and the JSON state queues.
 //!
-//! State files live in the XDG state directory and are written with mode
-//! `0600` because they contain message ciphertext. Malformed state is reported
-//! as [`Error::InvalidStateFile`] instead of being silently discarded.
+//! State files live in the XDG state directory and are written atomically with
+//! mode `0600` because they contain message ciphertext. Malformed state is
+//! reported as [`Error::InvalidStateFile`] instead of being silently discarded.
+//! Read-modify-write sequences on the queue files are serialised with an
+//! advisory lock so two concurrent `fish` processes cannot hand out or overwrite
+//! each other's parts.
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Read};
+use std::fs::File;
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::clipboard;
 use crate::config::Config;
-use crate::crypto::{parse, reassemble, Contact, Contacts, Parsed, PREFIX_MULTI};
+use crate::crypto::{
+    parse, reassemble, validate_part_lengths, Contact, Contacts, Parsed, PREFIX_MULTI,
+};
 use crate::error::Error;
 use crate::paths;
 
@@ -67,6 +74,13 @@ pub fn read_ciphertext_input(text: Option<String>) -> Result<String> {
     }
 
     Ok(String::new())
+}
+
+/// Whether a passphrase can be obtained without a terminal.
+pub fn passphrase_available() -> bool {
+    std::env::var_os("FISH_PASSPHRASE").is_some()
+        || std::io::stdin().is_terminal()
+        || std::io::stderr().is_terminal()
 }
 
 /// Picks the recipient contact: `-t NAME`, or the only known contact.
@@ -143,20 +157,60 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Starts a detached `fish _clear-clipboard` helper for the given hash.
-pub fn spawn_clear(hash: &str, secs: u64) -> Result<()> {
+///
+/// The hash is passed over the child's stdin, never in the process arguments,
+/// so it does not show up in `ps` output.
+pub fn spawn_clear(hash: &str, secs: u64) -> Result<Child> {
     let exe = std::env::current_exe().context("cannot locate the fish executable")?;
-    Command::new(exe)
+    let mut child = Command::new(exe)
         .arg("_clear-clipboard")
         .arg("--hash")
-        .arg(hash)
+        .arg("-")
         .arg("--secs")
         .arg(secs.to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("cannot start the clipboard-clear helper")?;
-    Ok(())
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(hash.as_bytes()) {
+            let _ = child.kill();
+            return Err(err).context("cannot pass the clipboard hash to the helper");
+        }
+    }
+
+    Ok(child)
+}
+
+/// Advisory lock serialising read-modify-write operations on the state files.
+pub struct StateLock {
+    file: Option<File>,
+}
+
+impl StateLock {
+    pub fn acquire() -> Result<Self> {
+        let dir = paths::state_dir()?;
+        paths::ensure_dir(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".lock"))
+            .with_context(|| format!("cannot open the state lock in {}", dir.display()))?;
+        file.lock_exclusive()
+            .context("cannot lock the state directory")?;
+        Ok(Self { file: Some(file) })
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.as_ref() {
+            let _ = FileExt::unlock(file);
+        }
+    }
 }
 
 /// Next queued part of a multi-part message produced by `fish encrypt`.
@@ -195,22 +249,55 @@ impl Outbox {
 pub struct Inbox {
     #[serde(default)]
     pub id: String,
+    /// Total number of parts in the message.
     #[serde(default)]
-    pub total: usize,
+    pub count: usize,
+    /// Length of the full base64 payload in characters.
+    #[serde(default)]
+    pub total_len: usize,
     /// Full wire tokens keyed by their decimal index (`"1"`, `"2"`, ...).
     #[serde(default)]
     pub parts: BTreeMap<String, String>,
 }
 
 impl Inbox {
-    /// Stores a part; a repeated index overwrites the older token.
-    fn absorb(&mut self, id: &str, total: usize, index: usize, token: &str) {
-        if self.id != id || self.total != total {
-            self.id = id.to_string();
-            self.total = total;
+    /// Stores a part after checking that it fits the message being collected.
+    ///
+    /// Parts of a different message start a new collection. A repeated index
+    /// only replaces the stored token when the new one is consistent with the
+    /// canonical chunk layout; a truncated or mismatched part is rejected
+    /// instead of silently overwriting good data.
+    fn absorb(&mut self, part: &Parsed) -> Result<()> {
+        let Parsed::Part {
+            id,
+            index,
+            count,
+            total_len,
+            chunk,
+        } = part
+        else {
+            return Err(Error::InvalidEnvelope("expected split message parts".into()).into());
+        };
+
+        if self.id != *id {
+            self.id = id.clone();
+            self.count = *count;
+            self.total_len = *total_len;
             self.parts.clear();
+        } else if self.count != *count || self.total_len != *total_len {
+            return Err(Error::CorruptedEnvelope(format!(
+                "part {index}/{count} declares a different size than the stored parts"
+            ))
+            .into());
         }
-        self.parts.insert(index.to_string(), token.to_string());
+
+        let token = format!("{PREFIX_MULTI}{id}.{index}/{count}.{total_len}.{chunk}");
+        let mut candidate = self.parts.clone();
+        candidate.insert(index.to_string(), token);
+        let lengths = stored_lengths(&candidate)?;
+        validate_part_lengths(&lengths, self.count, self.total_len)?;
+        self.parts = candidate;
+        Ok(())
     }
 
     pub fn have(&self) -> usize {
@@ -218,22 +305,44 @@ impl Inbox {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.total > 0
-            && self.parts.len() == self.total
-            && (1..=self.total).all(|index| self.parts.contains_key(&index.to_string()))
+        self.count > 0
+            && self.parts.len() == self.count
+            && (1..=self.count).all(|index| self.parts.contains_key(&index.to_string()))
     }
 
     fn ordered_tokens(&self) -> Vec<String> {
-        (1..=self.total)
+        (1..=self.count)
             .filter_map(|index| self.parts.get(&index.to_string()).cloned())
             .collect()
     }
 }
 
+fn stored_lengths(parts: &BTreeMap<String, String>) -> Result<BTreeMap<usize, usize>> {
+    let mut lengths = BTreeMap::new();
+    for (key, token) in parts {
+        let index: usize = key
+            .parse()
+            .map_err(|_| Error::CorruptedEnvelope(format!("invalid stored part index `{key}`")))?;
+        match parse(token) {
+            Ok(Parsed::Part { chunk, .. }) => {
+                lengths.insert(index, chunk.len());
+            }
+            _ => {
+                return Err(Error::CorruptedEnvelope(format!(
+                    "stored part {index} is not a split envelope"
+                ))
+                .into())
+            }
+        }
+    }
+    Ok(lengths)
+}
+
 /// Result of adding incoming parts to the inbox.
 #[derive(Debug)]
 pub enum Deposit {
-    /// The message is complete and can be decrypted.
+    /// The message is complete and can be decrypted. The inbox entry is only
+    /// removed after decryption succeeds (see [`clear_inbox`]).
     Complete(Vec<u8>),
     /// Still waiting for other parts.
     Stored {
@@ -271,47 +380,26 @@ pub fn scan_envelopes(text: &str) -> Scanned {
 }
 
 /// Adds parsed parts to the inbox, reassembling once every part is present.
+///
+/// The lock covers the whole read-modify-write so concurrent `fish` processes
+/// cannot lose parts. The inbox entry is left in place when the message is
+/// complete; callers clear it with [`clear_inbox`] after a successful decrypt.
 pub fn deposit_parts(parts: &[Parsed]) -> Result<Deposit> {
     if parts.is_empty() {
         return Err(Error::InvalidEnvelope("no parts to store".into()).into());
     }
 
+    let _lock = StateLock::acquire()?;
     let mut inbox = load_inbox()?.unwrap_or_default();
     let mut last_index = 0usize;
-    let mut batch_id: Option<&str> = None;
-    let mut batch_total: Option<usize> = None;
 
     for part in parts {
-        let Parsed::Part {
-            id,
-            index,
-            total,
-            chunk,
-        } = part
-        else {
+        let Parsed::Part { count, index, .. } = part else {
             return Err(Error::InvalidEnvelope("expected split message parts".into()).into());
         };
-
-        match batch_id {
-            Some(known) if known != id => {
-                return Err(
-                    Error::InvalidEnvelope("parts belong to different messages".into()).into(),
-                );
-            }
-            _ => batch_id = Some(id.as_str()),
-        }
-        match batch_total {
-            Some(known) if known != *total => {
-                return Err(
-                    Error::InvalidEnvelope("parts disagree on the total count".into()).into(),
-                );
-            }
-            _ => batch_total = Some(*total),
-        }
-
-        let token = format!("{PREFIX_MULTI}{id}.{index}/{total}.{chunk}");
-        inbox.absorb(id, *total, *index, &token);
+        inbox.absorb(part)?;
         last_index = *index;
+        debug_assert!(inbox.count == *count);
     }
 
     if inbox.is_complete() {
@@ -321,14 +409,17 @@ pub fn deposit_parts(parts: &[Parsed]) -> Result<Deposit> {
             .map(|token| parse(token))
             .collect::<Result<Vec<_>>>()?;
         let ciphertext = reassemble(&parsed)?;
-        clear_inbox()?;
+        // Persist the complete set before returning it: if decryption fails the
+        // parts stay on disk for inspection and retry. `decrypt`/`watch` clear
+        // the entry after a successful decrypt.
+        save_inbox(&inbox)?;
         Ok(Deposit::Complete(ciphertext))
     } else {
         save_inbox(&inbox)?;
         Ok(Deposit::Stored {
             index: last_index,
             have: inbox.have(),
-            total: inbox.total,
+            total: inbox.count,
         })
     }
 }
@@ -354,6 +445,7 @@ pub fn save_inbox(inbox: &Inbox) -> Result<()> {
 }
 
 pub fn clear_inbox() -> Result<()> {
+    let _lock = StateLock::acquire()?;
     remove_state(&paths::inbox_file()?)
 }
 

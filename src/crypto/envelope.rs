@@ -2,7 +2,9 @@
 //!
 //! A single message is `fish1.<base64 ciphertext>`. Larger ciphertexts are
 //! split into indexed parts shaped
-//! `fish1m.<id>.<index>/<total>.<base64 chunk>`.
+//! `fish1m.<id>.<index>/<count>.<total>.<base64 chunk>`, where `<total>` is the
+//! length of the full base64 payload in characters (it lets the receiver detect
+//! truncated or corrupted parts).
 //!
 //! The base64 alphabet is the standard one (not URL-safe) and padding is
 //! preserved, so the payload survives copy/paste through chat clients. No
@@ -41,21 +43,18 @@ impl Envelope {
     /// `max_chars` characters long.
     pub fn single(ciphertext: &[u8], max_chars: usize) -> Result<Self> {
         let encoded = STANDARD.encode(ciphertext);
+        if encoded.is_empty() {
+            return Err(Error::InvalidEnvelope("cannot encode an empty payload".into()).into());
+        }
 
         if PREFIX_SINGLE.len() + encoded.len() <= max_chars {
             return Ok(Envelope::Single(format!("{PREFIX_SINGLE}{encoded}")));
         }
-        if encoded.is_empty() {
-            return Err(Error::MessageTooSmall {
-                max_chars,
-                minimum: PREFIX_SINGLE.len(),
-            }
-            .into());
-        }
 
+        let total_len = encoded.len();
         let id = message_id(ciphertext);
-        let total = stable_part_count(encoded.len(), &id, max_chars)?;
-        let prefix_len = part_prefix_len(&id, total, total);
+        let total = stable_part_count(total_len, &id, max_chars)?;
+        let prefix_len = part_prefix_len(&id, total, total, total_len);
         let capacity = max_chars - prefix_len;
         debug_assert!(capacity >= MIN_CHUNK_CHARS);
 
@@ -64,7 +63,9 @@ impl Envelope {
             let index = offset + 1;
             let chunk = std::str::from_utf8(chunk)
                 .map_err(|_| Error::InvalidEnvelope("internal base64 encoding error".into()))?;
-            parts.push(format!("{PREFIX_MULTI}{id}.{index}/{total}.{chunk}"));
+            parts.push(format!(
+                "{PREFIX_MULTI}{id}.{index}/{total}.{total_len}.{chunk}"
+            ));
         }
 
         Ok(Envelope::Multi { id, parts })
@@ -84,14 +85,15 @@ impl Envelope {
         }
 
         let id = message_id(ciphertext);
-        let total = stable_part_count(encoded.len(), &id, max_chars)?;
-        let prefix = part_prefix_len(&id, total, total);
+        let total_len = encoded.len();
+        let total = stable_part_count(total_len, &id, max_chars)?;
+        let prefix = part_prefix_len(&id, total, total, total_len);
         let capacity = max_chars - prefix;
         debug_assert!(capacity >= MIN_CHUNK_CHARS);
 
         // Divide the base64 payload into exactly `total` equal chunks; using the
         // raw capacity would produce a single chunk for tiny payloads.
-        let chunk_size = encoded.len().div_ceil(total);
+        let chunk_size = total_len.div_ceil(total);
         debug_assert!(chunk_size <= capacity);
 
         let mut parts = Vec::with_capacity(total);
@@ -99,7 +101,9 @@ impl Envelope {
             let index = offset + 1;
             let chunk = std::str::from_utf8(chunk)
                 .map_err(|_| Error::InvalidEnvelope("internal base64 encoding error".into()))?;
-            parts.push(format!("{PREFIX_MULTI}{id}.{index}/{total}.{chunk}"));
+            parts.push(format!(
+                "{PREFIX_MULTI}{id}.{index}/{total}.{total_len}.{chunk}"
+            ));
         }
 
         Ok(Envelope::Multi { id, parts })
@@ -127,12 +131,8 @@ impl Envelope {
     }
 
     /// Total number of characters across every token, separators excluded.
-    pub fn len(&self) -> usize {
+    pub fn wire_len(&self) -> usize {
         self.tokens().iter().map(|token| token.len()).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.part_count() == 0
     }
 }
 
@@ -145,7 +145,10 @@ pub enum Parsed {
     Part {
         id: String,
         index: usize,
-        total: usize,
+        /// Total number of parts in the message.
+        count: usize,
+        /// Length of the full base64 payload in characters.
+        total_len: usize,
         chunk: String,
     },
 }
@@ -186,9 +189,10 @@ pub fn parse(text: &str) -> Result<Parsed> {
 }
 
 fn parse_part(body: &str) -> Result<Parsed> {
-    let mut fields = body.splitn(3, '.');
+    let mut fields = body.splitn(4, '.');
     let id = fields.next().unwrap_or_default();
     let range = fields.next().unwrap_or_default();
+    let total_len = fields.next().unwrap_or_default();
     let chunk = fields.next().unwrap_or_default();
 
     if id.len() != ID_LEN || !id.chars().all(|ch| ch.is_ascii_hexdigit()) {
@@ -199,45 +203,77 @@ fn parse_part(body: &str) -> Result<Parsed> {
         .next()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value >= 1)
-        .ok_or_else(|| Error::InvalidEnvelope(format!("invalid part index in `{body}`")))?;
-    let total = range
+        .ok_or_else(|| {
+            Error::InvalidEnvelope(format!("invalid part index in `{body}` (expected <i>/<n>)"))
+        })?;
+    let count = range
         .next()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value >= 1)
-        .ok_or_else(|| Error::InvalidEnvelope(format!("invalid part total in `{body}`")))?;
-    if range.next().is_some() || index > total {
-        return Err(Error::InvalidEnvelope(format!("invalid part range in `{body}`")).into());
+        .ok_or_else(|| {
+            Error::InvalidEnvelope(format!("invalid part count in `{body}` (expected <i>/<n>)"))
+        })?;
+    if range.next().is_some() || index > count {
+        return Err(Error::InvalidEnvelope(format!(
+            "invalid part range {index}/{count} in `{body}`"
+        ))
+        .into());
     }
+    let total_len = total_len
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            Error::InvalidEnvelope(format!(
+                "invalid total payload length in `{body}` (expected a positive integer)"
+            ))
+        })?;
     if chunk.is_empty() {
-        return Err(Error::InvalidEnvelope("empty part payload".into()).into());
+        return Err(
+            Error::InvalidEnvelope(format!("part {index}/{count} has an empty payload")).into(),
+        );
+    }
+    if !chunk.chars().all(is_base64_char) {
+        return Err(Error::InvalidEnvelope(format!(
+            "part {index}/{count} contains characters outside the base64 alphabet"
+        ))
+        .into());
     }
 
     Ok(Parsed::Part {
         id: id.to_ascii_lowercase(),
         index,
-        total,
+        count,
+        total_len,
         chunk: chunk.to_string(),
     })
+}
+
+fn is_base64_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=')
 }
 
 /// Reassembles parsed parts into the original ciphertext.
 ///
 /// Input order is irrelevant; duplicate, missing or mismatched parts are
-/// rejected.
+/// rejected. The declared total base64 length is checked against the parts so a
+/// truncated copy is reported as corruption instead of yielding garbage.
 pub fn reassemble(parts: &[Parsed]) -> Result<Vec<u8>> {
     if parts.is_empty() {
-        return Err(Error::InvalidEnvelope("no parts to reassemble".into()).into());
+        return Err(Error::IncompleteEnvelope("no parts to reassemble".into()).into());
     }
 
     let mut id: Option<&str> = None;
-    let mut total: Option<usize> = None;
+    let mut count: Option<usize> = None;
+    let mut total_len: Option<usize> = None;
     let mut chunks: BTreeMap<usize, &str> = BTreeMap::new();
 
     for part in parts {
         let Parsed::Part {
             id: part_id,
             index,
-            total: part_total,
+            count: part_count,
+            total_len: part_total_len,
             chunk,
         } = part
         else {
@@ -255,14 +291,23 @@ pub fn reassemble(parts: &[Parsed]) -> Result<Vec<u8>> {
             }
             _ => id = Some(part_id),
         }
-        match total {
-            Some(known) if known != *part_total => {
+        match count {
+            Some(known) if known != *part_count => {
                 return Err(Error::InvalidEnvelope(format!(
-                    "parts disagree on the total count ({known} and {part_total})"
+                    "parts disagree on the count ({known} and {part_count})"
                 ))
                 .into());
             }
-            _ => total = Some(*part_total),
+            _ => count = Some(*part_count),
+        }
+        match total_len {
+            Some(known) if known != *part_total_len => {
+                return Err(Error::CorruptedEnvelope(format!(
+                    "parts disagree on the total payload length ({known} and {part_total_len})"
+                ))
+                .into());
+            }
+            _ => total_len = Some(*part_total_len),
         }
 
         if chunks.insert(*index, chunk).is_some() {
@@ -270,28 +315,105 @@ pub fn reassemble(parts: &[Parsed]) -> Result<Vec<u8>> {
         }
     }
 
-    let total = total.unwrap_or_default();
-    if chunks.len() != total {
-        return Err(Error::InvalidEnvelope(format!(
-            "incomplete message: got {} of {total} parts",
+    let count = count.unwrap_or_default();
+    let total_len = total_len.unwrap_or_default();
+    if chunks.len() != count {
+        return Err(Error::IncompleteEnvelope(format!(
+            "incomplete message: got {} of {count} parts",
             chunks.len()
         ))
         .into());
     }
-    for index in 1..=total {
+    for index in 1..=count {
         if !chunks.contains_key(&index) {
-            return Err(Error::InvalidEnvelope(format!("missing part {index}")).into());
+            return Err(Error::IncompleteEnvelope(format!("missing part {index}")).into());
         }
     }
+
+    if total_len % 4 != 0 {
+        return Err(Error::CorruptedEnvelope(format!(
+            "declared payload length {total_len} is not a multiple of 4"
+        ))
+        .into());
+    }
+
+    let lengths: BTreeMap<usize, usize> = chunks
+        .iter()
+        .map(|(index, chunk)| (*index, chunk.len()))
+        .collect();
+    validate_part_lengths(&lengths, count, total_len)?;
 
     let mut encoded = String::new();
     for chunk in chunks.values() {
         encoded.push_str(chunk);
     }
+    if encoded.len() != total_len {
+        return Err(Error::CorruptedEnvelope(format!(
+            "the parts add up to {} characters, expected {total_len}",
+            encoded.len()
+        ))
+        .into());
+    }
 
     STANDARD
         .decode(encoded)
-        .map_err(|err| Error::InvalidEnvelope(format!("invalid base64 payload: {err}")).into())
+        .map_err(|err| Error::CorruptedEnvelope(format!("invalid base64 payload: {err}")).into())
+}
+
+/// Validates the canonical chunk layout: parts `1..count-1` share one length
+/// and the last part is no longer than them.
+///
+/// Any subset of parts may be supplied (that is what the inbox stores), so only
+/// present parts are checked. When only the final part is known the layout
+/// cannot be derived yet and validation is deferred.
+pub fn validate_part_lengths(
+    lengths: &BTreeMap<usize, usize>,
+    count: usize,
+    total_len: usize,
+) -> Result<()> {
+    if lengths.is_empty() || count < 2 {
+        return Ok(());
+    }
+
+    let full = lengths
+        .iter()
+        .filter(|(index, _)| **index < count)
+        .map(|(_, length)| *length)
+        .max();
+    let Some(full) = full else {
+        // Only the trailing part has been seen so far.
+        return Ok(());
+    };
+    if full == 0 {
+        return Err(Error::CorruptedEnvelope("a part has an empty payload".into()).into());
+    }
+
+    let head = full
+        .checked_mul(count - 1)
+        .ok_or_else(|| Error::CorruptedEnvelope("part count overflow".into()))?;
+    let expected_last = total_len.checked_sub(head).ok_or_else(|| {
+        Error::CorruptedEnvelope(format!(
+            "the parts are longer than the declared payload length {total_len}"
+        ))
+    })?;
+    if expected_last == 0 || expected_last > full {
+        return Err(Error::CorruptedEnvelope(format!(
+            "part sizes do not add up to the declared payload length {total_len}"
+        ))
+        .into());
+    }
+
+    for (index, actual) in lengths {
+        let expected = if *index == count { expected_last } else { full };
+        if *actual != expected {
+            return Err(Error::CorruptedEnvelope(format!(
+                "part {index}/{count} has {actual} characters, expected {expected}"
+            ))
+            .into());
+        }
+    }
+
+    Ok(())
 }
 
 /// Total wire length of the given parsed parts (sum of token lengths).
@@ -305,7 +427,8 @@ pub fn envelope_len(parts: &[Parsed]) -> usize {
             Parsed::Part {
                 id,
                 index,
-                total,
+                count,
+                total_len,
                 chunk,
             } => {
                 PREFIX_MULTI.len()
@@ -313,7 +436,9 @@ pub fn envelope_len(parts: &[Parsed]) -> usize {
                     + 1
                     + digits(*index)
                     + 1
-                    + digits(*total)
+                    + digits(*count)
+                    + 1
+                    + digits(*total_len)
                     + 1
                     + chunk.len()
             }
@@ -335,19 +460,28 @@ fn digits(mut value: usize) -> usize {
     digits
 }
 
-fn part_prefix_len(id: &str, index: usize, total: usize) -> usize {
-    PREFIX_MULTI.len() + id.len() + 1 + digits(index) + 1 + digits(total) + 1
+fn part_prefix_len(id: &str, index: usize, count: usize, total_len: usize) -> usize {
+    PREFIX_MULTI.len()
+        + id.len()
+        + 1
+        + digits(index)
+        + 1
+        + digits(count)
+        + 1
+        + digits(total_len)
+        + 1
 }
 
 /// Finds the number of parts such that the part prefix (which depends on the
-/// number of digits of `total`) and the resulting chunk size are consistent.
+/// number of digits of `count` and of `total_len`) and the resulting chunk size
+/// are consistent.
 fn stable_part_count(encoded_len: usize, id: &str, max_chars: usize) -> Result<usize> {
-    let mut total = 2usize;
+    let mut count = 2usize;
 
     for _ in 0..32 {
-        // Use the widest possible index (equal to `total`) for the prefix, so
+        // Use the widest possible index (equal to `count`) for the prefix, so
         // every part fits regardless of its own index.
-        let prefix = part_prefix_len(id, total, total);
+        let prefix = part_prefix_len(id, count, count, encoded_len);
         let capacity = match max_chars.checked_sub(prefix) {
             Some(capacity) if capacity >= MIN_CHUNK_CHARS => capacity,
             _ => {
@@ -360,10 +494,10 @@ fn stable_part_count(encoded_len: usize, id: &str, max_chars: usize) -> Result<u
         };
 
         let needed = encoded_len.div_ceil(capacity).max(2);
-        if needed == total {
-            return Ok(total);
+        if needed == count {
+            return Ok(count);
         }
-        total = needed;
+        count = needed;
     }
 
     bail!(Error::InvalidEnvelope(
@@ -475,7 +609,90 @@ mod tests {
         assert!(parse("fish1m.short.1/2.abc").is_err());
         assert!(parse("fish1m.abcdef12.3/2.abc").is_err());
         assert!(parse("fish1m.abcdef12.1/2.").is_err());
+        // Missing or non-numeric total payload length.
+        assert!(parse("fish1m.abcdef12.1/2.40").is_err());
+        assert!(parse("fish1m.abcdef12.1/2.0.AAAA").is_err());
+        // Characters outside the base64 alphabet (a dot can only appear after
+        // the chunk in malformed input, not inside a valid payload).
+        assert!(parse("fish1m.abcdef12.1/2.40.AA.A").is_err());
         assert!(reassemble(&[]).is_err());
+    }
+
+    #[test]
+    fn truncated_parts_are_reported() {
+        let data = payload(5000);
+        let Envelope::Multi { parts, .. } = Envelope::single(&data, 1000).expect("encode") else {
+            panic!("expected a split envelope");
+        };
+
+        // Drop one character from a middle part: parse still succeeds but the
+        // declared total length no longer matches.
+        let mut parsed: Vec<Parsed> = parts
+            .iter()
+            .map(|part| parse(part).expect("parse"))
+            .collect();
+        let trimmed = match &parsed[1] {
+            Parsed::Part { chunk, .. } => {
+                let mut shorter = chunk.clone();
+                shorter.pop();
+                shorter
+            }
+            other => panic!("expected a part, got {other:?}"),
+        };
+        let rewritten = match &parsed[1] {
+            Parsed::Part {
+                id,
+                index,
+                count,
+                total_len,
+                ..
+            } => format!("{PREFIX_MULTI}{id}.{index}/{count}.{total_len}.{trimmed}"),
+            other => panic!("expected a part, got {other:?}"),
+        };
+        parsed[1] = parse(&rewritten).expect("parse rewritten");
+
+        let error = reassemble(&parsed).expect_err("truncated part must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("part 2/") && message.contains("characters, expected"),
+            "unexpected error: {message}"
+        );
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::CorruptedEnvelope(_))
+        ));
+    }
+
+    #[test]
+    fn inconsistent_total_length_is_rejected() {
+        let data = payload(5000);
+        let Envelope::Multi { parts, .. } = Envelope::single(&data, 1000).expect("encode") else {
+            panic!("expected a split envelope");
+        };
+        let mut parsed: Vec<Parsed> = parts
+            .iter()
+            .map(|part| parse(part).expect("parse"))
+            .collect();
+        let rewritten = match &parsed[1] {
+            Parsed::Part {
+                id,
+                index,
+                count,
+                total_len,
+                chunk,
+            } => format!(
+                "{PREFIX_MULTI}{id}.{index}/{count}.{}.{chunk}",
+                total_len + 4
+            ),
+            other => panic!("expected a part, got {other:?}"),
+        };
+        parsed[1] = parse(&rewritten).expect("parse rewritten");
+
+        let error = reassemble(&parsed).expect_err("mismatched total length");
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::CorruptedEnvelope(_))
+        ));
     }
 
     #[test]
@@ -532,8 +749,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_payload_is_single() {
-        let envelope = Envelope::single(&[], 2000).expect("encode");
-        assert_eq!(envelope.tokens(), vec![PREFIX_SINGLE]);
+    fn empty_payload_is_rejected() {
+        let error = Envelope::single(&[], 2000).expect_err("empty payload");
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::InvalidEnvelope(_))
+        ));
+        assert!(Envelope::forced_split(&[], 2000).is_err());
     }
 }

@@ -39,7 +39,7 @@ pub enum Commands {
     Encrypt(EncryptArgs),
     /// Decrypt a message from a contact
     Decrypt(DecryptArgs),
-    /// Print the next queued incoming message
+    /// Print and copy the next queued part of the current outgoing message
     Next,
     /// Show how many characters still fit in one message
     Capacity(CapacityArgs),
@@ -240,8 +240,8 @@ pub enum ConfigCommands {
 
 #[derive(Debug, Args)]
 pub struct ClearClipboardArgs {
-    /// Hash of the clipboard content that should be cleared
-    #[arg(long, value_name = "HASH")]
+    /// Hash of the clipboard content that should be cleared, or `-` to read it from stdin
+    #[arg(long, value_name = "HASH", allow_hyphen_values = true)]
     pub hash: String,
 
     /// Delay in seconds

@@ -98,9 +98,10 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
 
 /// Writes a file that must stay private to the current user (keys, contacts).
 ///
-/// On Unix the file is created with mode `0600` and an existing file has its
-/// permissions tightened as well, so a pre-existing world-readable file cannot
-/// keep leaking its contents.
+/// The data is written to a temporary file in the same directory and then
+/// renamed into place, so readers never observe a partially written file. On
+/// Unix the file is created with mode `0600` and an existing file keeps or gets
+/// that mode.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -108,6 +109,36 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         }
     }
 
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("{} has no file name", path.display()))?;
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let unique = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = directory.join(format!(
+        ".{}.{}.{unique}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+
+    if let Err(err) = write_private_file_direct(&temporary, contents) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err).with_context(|| format!("cannot replace {}", path.display()));
+    }
+
+    Ok(())
+}
+
+/// Counter making temporary file names unique within a process.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_private_file_direct(path: &Path, contents: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -133,4 +164,45 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn private_write_is_atomic_and_leaves_no_temp_files() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("state.json");
+
+        write_private_file(&path, b"first").expect("write");
+        write_private_file(&path, b"second").expect("rewrite");
+
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("state.json");
+        write_private_file(&path, b"secret").expect("write");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

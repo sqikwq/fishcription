@@ -10,11 +10,13 @@ pub mod passphrase;
 pub use capacity::measure_capacity;
 pub use contacts::{AddOutcome, Contact, Contacts};
 pub use envelope::{
-    envelope_len, parse, reassemble, Envelope, Parsed, PREFIX_MULTI, PREFIX_SINGLE,
+    envelope_len, parse, reassemble, validate_part_lengths, Envelope, Parsed, PREFIX_MULTI,
+    PREFIX_SINGLE,
 };
 pub use identity::Identity;
 pub use message::{
-    decrypt, encrypt_auto, encrypt_raw, Decrypted, EncryptOutcome, EncryptPolicy, SignerInfo,
+    decrypt, encrypt_auto, encrypt_forced, encrypt_raw, Decrypted, EncryptOutcome, EncryptPolicy,
+    SignerInfo,
 };
 pub use passphrase::resolve_passphrase;
 

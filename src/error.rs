@@ -56,6 +56,15 @@ pub enum Error {
     #[error("invalid envelope: {0}")]
     InvalidEnvelope(String),
 
+    #[error("incomplete envelope: {0}")]
+    IncompleteEnvelope(String),
+
+    #[error("corrupted envelope: {0}")]
+    CorruptedEnvelope(String),
+
+    #[error("no fish envelope found in the input")]
+    NoEnvelope,
+
     #[error(
         "message limit of {max_chars} characters is too small to split messages; \
          use at least {minimum}"
@@ -78,6 +87,15 @@ pub enum Error {
 
     #[error("invalid ciphertext: {0}")]
     InvalidCiphertext(String),
+
+    #[error("the signature is invalid: the message may have been modified")]
+    InvalidSignature,
+
+    #[error(
+        "measuring signed capacity requires the key passphrase; set FISH_PASSPHRASE, \
+         run in a terminal, or use --no-sign"
+    )]
+    PassphraseRequired,
 
     #[error("the message is empty; pass it as an argument or through stdin")]
     EmptyMessage,
@@ -120,19 +138,11 @@ pub enum Error {
 
     #[error("cannot read state file: {0}")]
     InvalidStateFile(String),
-
-    #[error("`{0}` is not implemented yet")]
-    NotImplemented(&'static str),
 }
 
 /// Maps an error to the process exit code used by the binary.
 ///
-/// Everything user-facing exits with `1`, except commands that are declared but
-/// not implemented yet (phase 2/3), which exit with `2` so scripts can tell the
-/// difference from a real failure.
-pub fn exit_code(error: &AnyhowError) -> u8 {
-    match error.downcast_ref::<Error>() {
-        Some(Error::NotImplemented(_)) => 2,
-        _ => 1,
-    }
+/// Every user-facing error exits with `1`.
+pub fn exit_code(_error: &AnyhowError) -> u8 {
+    1
 }

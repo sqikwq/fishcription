@@ -39,13 +39,15 @@ fish decrypt                     # bierze treść ze schowka
 ```
 
 Każdy token jest czystym tekstem w osobnej linii, gotowym do wklejenia do
-Discorda. Nie dekorujemy go i nie łamiemy linii wewnątrz tokenu.
+Discorda. Nie dekorujemy go i nie łamiemy linii wewnątrz tokenu. `--print`
+wypisuje plaintext bajt w bajt (bez dodawania `\n`) i nie wyłącza kopiowania.
 
 ## Długie wiadomości i `fish next`
 
 Gdy wiadomość przekracza limit (`message.max_chars`, domyślnie 2000 znaków),
-`encrypt` dzieli ją na części `fish1m.<id>.<i>/<n>.<chunk>`. Pierwsza część
-trafia do schowka, a pozostałe do kolejki `outbox.json`:
+`encrypt` dzieli ją na części `fish1m.<id>.<i>/<n>.<total>.<chunk>`, gdzie
+`<total>` to długość pełnego base64 (pozwala wykryć obcięte części). Pierwsza
+część trafia do schowka, a pozostałe do kolejki `outbox.json`:
 
 ```sh
 fish encrypt -t bob "$(cat dlugi_tekst.txt)"   # N linii na stdout
@@ -67,8 +69,9 @@ fish decrypt "fish1m.abcd1234.3/3...."   # komplet -> plaintext
 ```
 
 `split.mode` w `config.toml` przyjmuje `auto` (domyślnie), `never` i `always`.
-`always` wymusza format wieloczęściowy nawet dla krótkich wiadomości;
-`fish encrypt --no-split` wyłącza dzielenie dla pojedynczego wywołania.
+`always` wymusza format wieloczęściowy nawet dla krótkich wiadomości i wybiera
+wariant (podpisany/niepodpisany) o mniejszej liczbie części (remis zachowuje
+podpis); `fish encrypt --no-split` wyłącza dzielenie dla pojedynczego wywołania.
 
 ## Limit i pojemność
 
@@ -78,7 +81,10 @@ fish capacity -t bob --no-sign    # podpis zajmuje miejsce, więc jest go więce
 fish encrypt -t bob --max 500 "krótszy limit"
 ```
 
-`--max` musi wynosić co najmniej 64 znaki.
+`--max` musi wynosić co najmniej 64 znaki. Gdy wiadomość zmieściłaby się ponad
+sufit sondy (8192 znaki), wynik ma postać `Max plaintext: at least 8192 ...`.
+Pomiar wariantu podpisanego wymaga hasła: bez terminala ustaw
+`FISH_PASSPHRASE` albo użyj `--no-sign`.
 
 ## Podpisy i zaufanie
 

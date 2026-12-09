@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::cli::EncryptArgs;
 use crate::config::{Config, SplitMode};
 use crate::crypto::{
-    encrypt_auto, encrypt_raw, resolve_passphrase, Contacts, EncryptPolicy, Envelope, Identity,
+    encrypt_auto, encrypt_forced, resolve_passphrase, Contacts, EncryptPolicy, Envelope, Identity,
 };
 use crate::error::Error;
 
@@ -39,19 +39,18 @@ pub fn run(args: EncryptArgs) -> Result<()> {
         .as_ref()
         .map(|passphrase| (identity.secret_key(), passphrase));
 
-    let (envelope, signed) = if force_split {
-        let ciphertext = encrypt_raw(&text, &recipient, signer)?;
-        (Envelope::forced_split(&ciphertext, max_chars)?, sign)
+    let policy = EncryptPolicy {
+        sign,
+        max_chars,
+        allow_split,
+    };
+    let outcome = if force_split {
+        encrypt_forced(&text, &recipient, signer, &policy)?
     } else {
-        let policy = EncryptPolicy {
-            sign,
-            max_chars,
-            allow_split,
-        };
-        let outcome = encrypt_auto(&text, &recipient, signer, &policy)?;
-        (outcome.envelope, outcome.signed)
+        encrypt_auto(&text, &recipient, signer, &policy)?
     };
 
+    let envelope = outcome.envelope;
     let tokens: Vec<String> = envelope
         .tokens()
         .iter()
@@ -61,15 +60,15 @@ pub fn run(args: EncryptArgs) -> Result<()> {
         println!("{token}");
     }
 
-    print_summary(&text, &envelope, signed, sign, max_chars);
+    print_summary(&text, &envelope, outcome.signed, sign, max_chars);
+
+    // A multi-part output always populates the queue, even with `--no-copy`:
+    // the user may fetch the remaining parts with `fish next` later.
+    if let Envelope::Multi { id, .. } = &envelope {
+        common::save_outbox(&Outbox::new(id.clone(), tokens.clone()))?;
+    }
 
     if config.clipboard.copy_after_encrypt && !args.no_copy {
-        if let Envelope::Multi { id, .. } = &envelope {
-            // A new message replaces whatever was still queued: the queue only
-            // ever tracks the latest multi-part output.
-            common::save_outbox(&Outbox::new(id.clone(), tokens.clone()))?;
-        }
-
         if let Some(first) = tokens.first() {
             let copied = common::copy_or_warn(first);
             if copied && envelope.is_split() {

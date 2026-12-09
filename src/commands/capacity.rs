@@ -4,7 +4,11 @@ use anyhow::Result;
 
 use crate::cli::CapacityArgs;
 use crate::config::Config;
-use crate::crypto::{format_fingerprint, measure_capacity, resolve_passphrase, Contacts, Identity};
+use crate::crypto::{
+    capacity::MAX_PROBE, format_fingerprint, measure_capacity, resolve_passphrase, Contacts,
+    Identity,
+};
+use crate::error::Error;
 
 use super::common;
 
@@ -16,6 +20,9 @@ pub fn run(args: CapacityArgs) -> Result<()> {
     let recipient = contact.parse_key()?;
 
     let sign = common::sign_requested(args.no_sign, args.sign, &config);
+    if sign && !common::passphrase_available() {
+        return Err(Error::PassphraseRequired.into());
+    }
     let max_chars = common::resolve_max_chars(None, &config)?;
     let passphrase = if sign {
         Some(resolve_passphrase("Passphrase: ", false)?)
@@ -26,17 +33,19 @@ pub fn run(args: CapacityArgs) -> Result<()> {
         .as_ref()
         .map(|passphrase| (identity.secret_key(), passphrase));
 
-    let capacity = measure_capacity(&recipient, signer, sign, max_chars)?;
+    let measured = measure_capacity(&recipient, signer, sign, max_chars)?;
 
     println!(
         "Recipient: {} ({})",
         contact.name,
         format_fingerprint(&contact.fingerprint)
     );
-    println!(
-        "Max plaintext: {capacity} characters ({}, limit {max_chars})",
-        if sign { "signed" } else { "unsigned" }
-    );
+    let status = if sign { "signed" } else { "unsigned" };
+    if measured >= MAX_PROBE {
+        println!("Max plaintext: at least {measured} characters ({status}, limit {max_chars})");
+    } else {
+        println!("Max plaintext: {measured} characters ({status}, limit {max_chars})");
+    }
 
     Ok(())
 }

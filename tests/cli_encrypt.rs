@@ -1,10 +1,16 @@
-//! CLI tests for `fish encrypt`, `fish decrypt` and `fish next`.
+//! CLI tests for `fish encrypt`, `fish decrypt`, `fish next` and `fish watch`.
 
 mod common;
 
 use std::fs;
+use std::process::Output;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use common::User;
+use pgp::composed::{Deserializable, MessageBuilder, SignedSecretKey};
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::types::Password;
 use predicates::prelude::*;
 
 fn setup() -> (User, User) {
@@ -45,11 +51,14 @@ fn encrypt(user: &User, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn decrypted(user: &User, token: &str) -> String {
-    let output = user.run(&["decrypt", "--print", token]);
+fn decrypt(user: &User, args: &[&str]) -> Output {
+    user.run(args)
+}
+
+fn expect_stdout(output: Output) -> String {
     assert!(
         output.status.success(),
-        "decrypt failed: {}",
+        "command failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("utf8 stdout")
@@ -76,7 +85,10 @@ fn encrypt_single_copies_token_and_bob_decrypts() {
     assert!(token.len() <= 2000);
     assert_eq!(alice.clipboard_text(), token);
 
-    assert_eq!(decrypted(&bob, token), "hello world\n");
+    assert_eq!(
+        expect_stdout(decrypt(&bob, &["decrypt", "--print", token])),
+        "hello world"
+    );
 }
 
 #[test]
@@ -87,7 +99,10 @@ fn unicode_and_emoji_roundtrip() {
     let lines = encrypt(&alice, &["encrypt", "-t", "bob", text]);
     assert_eq!(lines.len(), 1);
 
-    assert_eq!(decrypted(&bob, &lines[0]), format!("{text}\n"));
+    assert_eq!(
+        expect_stdout(decrypt(&bob, &["decrypt", "--print", &lines[0]])),
+        text
+    );
 }
 
 #[test]
@@ -108,7 +123,10 @@ fn encrypt_reads_stdin_and_strips_one_newline() {
     let stdout = String::from_utf8(output.stdout).expect("utf8");
     let token = stdout.lines().next().expect("token").to_string();
 
-    assert_eq!(decrypted(&bob, &token), "hello from stdin\n");
+    assert_eq!(
+        expect_stdout(decrypt(&bob, &["decrypt", "--print", &token])),
+        "hello from stdin"
+    );
 }
 
 #[test]
@@ -150,7 +168,7 @@ fn unsigned_messages_need_policy_relaxation() {
         .args(["decrypt", "--print", token])
         .assert()
         .success()
-        .stdout("unsigned hello\n")
+        .stdout("unsigned hello")
         .stderr(predicate::str::contains("warning"));
 }
 
@@ -162,6 +180,21 @@ fn no_split_rejects_messages_over_the_limit() {
     alice
         .fish()
         .args(["encrypt", "-t", "bob", "--no-split", "--max", "64", &text])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("splitting is disabled"));
+}
+
+#[test]
+fn split_mode_never_from_config_rejects_long_messages() {
+    let (alice, _bob) = setup();
+    alice.config_set("split.mode", "never");
+    let text = pseudo_text(5000);
+
+    alice
+        .fish()
+        .args(["encrypt", "-t", "bob", &text])
         .assert()
         .failure()
         .code(1)
@@ -213,15 +246,9 @@ fn multi_part_encrypt_next_and_reverse_reassembly() {
             .stderr(predicate::str::contains("stored part"));
     }
 
-    let output = bob.run(&["decrypt", "--print", &lines[0]]);
-    assert!(
-        output.status.success(),
-        "final decrypt failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(
-        String::from_utf8(output.stdout).expect("utf8"),
-        format!("{text}\n")
+        expect_stdout(decrypt(&bob, &["decrypt", "--print", &lines[0]])),
+        text
     );
     assert!(
         !bob.state_file("inbox.json").exists(),
@@ -254,7 +281,7 @@ fn unknown_signer_requires_an_explicit_override() {
         .args(["decrypt", "--print", "--allow-unknown-signer", token])
         .assert()
         .success()
-        .stdout("from carol\n");
+        .stdout("from carol");
 }
 
 #[test]
@@ -267,4 +294,356 @@ fn next_without_a_queue_is_not_an_error() {
         .assert()
         .success()
         .stderr(predicate::str::contains("no queued parts"));
+}
+
+#[test]
+fn print_is_byte_exact_and_still_copies() {
+    let (alice, bob) = setup();
+    let text = "line one\nline two\n";
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", text]);
+
+    let stdout = expect_stdout(decrypt(&bob, &["decrypt", "--print", &lines[0]]));
+    assert_eq!(stdout, text, "stdout must be byte-for-byte identical");
+    assert_eq!(bob.clipboard_text(), text, "--print must still copy");
+}
+
+#[test]
+fn decrypt_no_copy_leaves_the_clipboard_untouched() {
+    let (alice, bob) = setup();
+    fs::write(&bob.clipboard_file, "keep me").expect("seed clipboard");
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", "no copy please"]);
+
+    let stdout = expect_stdout(decrypt(
+        &bob,
+        &["decrypt", "--print", "--no-copy", &lines[0]],
+    ));
+    assert_eq!(stdout, "no copy please");
+    assert_eq!(bob.clipboard_text(), "keep me");
+}
+
+/// Builds a signed (unencrypted) OpenPGP message and corrupts one plaintext
+/// byte, so the signature is invalid even though the packet parses.
+fn tampered_token(user: &User, text: &str) -> String {
+    let armored =
+        fs::read_to_string(user.config_dir.join("identity.sec.asc")).expect("read secret key");
+    let (key, _headers) = SignedSecretKey::from_string(&armored).expect("parse secret key");
+
+    let mut rng = rand::thread_rng();
+    let mut builder = MessageBuilder::from_bytes("message", text.as_bytes().to_vec());
+    builder.sign(
+        &key.primary_key,
+        Password::from("test-passphrase"),
+        HashAlgorithm::Sha256,
+    );
+    let mut bytes = builder.to_vec(&mut rng).expect("build signed message");
+
+    let position = bytes
+        .windows(text.len())
+        .position(|window| window == text.as_bytes())
+        .expect("literal payload present");
+    bytes[position] ^= 0x01;
+
+    format!("fish1.{}", STANDARD.encode(bytes))
+}
+
+#[test]
+fn tampered_signature_is_rejected_and_cannot_be_allowed() {
+    let bob = User::new();
+    bob.init("bob");
+    let text = "transfer 10 coins";
+    let token = tampered_token(&bob, text);
+
+    bob.fish()
+        .args(["decrypt", "--print", &token])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("signature is invalid"));
+
+    // `--allow-unknown-signer` must not bypass a broken signature.
+    bob.fish()
+        .args(["decrypt", "--print", "--allow-unknown-signer", &token])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("signature is invalid"));
+
+    // `--no-verify` still exposes the (tampered) plaintext, as documented.
+    let mut tampered = text.as_bytes().to_vec();
+    tampered[0] ^= 0x01;
+    let expected = String::from_utf8(tampered).expect("utf8");
+    bob.fish()
+        .args(["decrypt", "--print", "--no-verify", &token])
+        .assert()
+        .success()
+        .stdout(expected);
+}
+
+#[test]
+fn multi_encrypt_without_copy_still_queues_parts() {
+    let (alice, _bob) = setup();
+    let text = pseudo_text(5000);
+
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", "--no-copy", &text]);
+    assert!(lines.len() > 1);
+    assert_eq!(alice.clipboard_text(), "", "clipboard must stay empty");
+    assert!(
+        alice.state_file("outbox.json").exists(),
+        "a split message must populate outbox.json even with --no-copy"
+    );
+}
+
+#[test]
+fn new_multi_encrypt_replaces_the_outbox() {
+    let (alice, _bob) = setup();
+    let first = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    assert!(first.len() > 1);
+    let first_state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(alice.state_file("outbox.json")).expect("read"))
+            .expect("json");
+    let first_id = first_state["id"].as_str().expect("id").to_string();
+    assert_eq!(first_state["next"], 2);
+
+    let second = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5001)]);
+    assert!(second.len() > 1);
+    let second_state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(alice.state_file("outbox.json")).expect("read"))
+            .expect("json");
+    assert_ne!(first_id, second_state["id"].as_str().expect("id"));
+    assert_eq!(second_state["next"], 2);
+    assert_eq!(
+        second_state["parts"].as_array().expect("parts").len(),
+        second.len()
+    );
+}
+
+#[test]
+fn corrupted_inbox_state_is_reported() {
+    let (alice, bob) = setup();
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    assert!(lines.len() > 1);
+    fs::create_dir_all(&bob.state_dir).expect("create state dir");
+    fs::write(bob.state_file("inbox.json"), "this is not json").expect("corrupt inbox");
+
+    bob.fish()
+        .args(["decrypt", &lines[0]])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("state file"));
+}
+
+#[test]
+fn failed_decrypt_keeps_collected_parts() {
+    let bob = User::new();
+    bob.init("bob");
+
+    // A well-formed envelope around bytes that are not an OpenPGP message:
+    // reassembly succeeds, decryption fails.
+    let envelope =
+        fishcryption::crypto::Envelope::forced_split(&[0u8; 128], 1000).expect("envelope");
+    let tokens = envelope.tokens().join(" ");
+
+    bob.fish()
+        .args(["decrypt", &tokens])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("the collected parts are kept"));
+    assert!(
+        bob.state_file("inbox.json").exists(),
+        "complete parts must be kept after a failed decrypt"
+    );
+}
+
+#[test]
+fn truncated_part_is_detected_not_stored() {
+    let (alice, bob) = setup();
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    assert!(lines.len() > 2);
+
+    let mut truncated = lines.clone();
+    let last = truncated.last_mut().expect("last part");
+    last.pop();
+    let pasted = truncated.join(" ");
+
+    bob.fish()
+        .args(["decrypt", &pasted])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("characters, expected"))
+        .stderr(predicate::str::contains("stored part").not());
+}
+
+#[test]
+fn watch_once_reassembles_parts_pasted_together() {
+    let (alice, bob) = setup();
+    let text = pseudo_text(5000);
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &text]);
+    assert!(lines.len() > 1);
+
+    fs::write(&bob.clipboard_file, lines.join(" ")).expect("seed clipboard");
+    let output = bob.run(&["watch", "--once"]);
+    assert_eq!(expect_stdout(output), text);
+    assert!(!bob.state_file("inbox.json").exists());
+}
+
+#[test]
+fn watch_does_not_repeat_failed_content() {
+    let bob = User::new();
+    bob.init("bob");
+    // Parses as a single envelope but is not a valid OpenPGP message.
+    fs::write(&bob.clipboard_file, "fish1.AAAA").expect("seed clipboard");
+
+    let first = bob.run(&["watch", "--once"]);
+    assert!(first.status.success());
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("warning"),
+        "first pass should warn"
+    );
+
+    let second = bob.run(&["watch", "--once"]);
+    assert!(second.status.success());
+    assert!(second.stdout.is_empty(), "second pass must not print");
+    assert!(
+        second.stderr.is_empty(),
+        "second pass must not repeat the error: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+#[test]
+fn concurrent_next_hands_out_distinct_parts() {
+    let (alice, _bob) = setup();
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    assert!(lines.len() >= 3);
+
+    let mut first = alice.command();
+    first.args(["next"]);
+    first.stdout(std::process::Stdio::piped());
+    first.stderr(std::process::Stdio::piped());
+    let mut second = alice.command();
+    second.args(["next"]);
+    second.stdout(std::process::Stdio::piped());
+    second.stderr(std::process::Stdio::piped());
+
+    let first = first.spawn().expect("spawn first next");
+    let second = second.spawn().expect("spawn second next");
+    let first = first.wait_with_output().expect("first output");
+    let second = second.wait_with_output().expect("second output");
+
+    assert!(first.status.success());
+    assert!(second.status.success());
+    let mut tokens = vec![
+        String::from_utf8(first.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string(),
+        String::from_utf8(second.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string(),
+    ];
+    tokens.sort();
+    let mut expected = vec![lines[1].clone(), lines[2].clone()];
+    expected.sort();
+    assert_eq!(tokens, expected, "concurrent next calls repeated a part");
+}
+
+#[test]
+fn state_files_are_private_and_contain_no_plaintext() {
+    let (alice, bob) = setup();
+    let secret = "top secret plaintext payload";
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    bob.fish().args(["decrypt", &lines[0]]).assert().success();
+    fs::write(&bob.clipboard_file, "not an envelope").expect("seed clipboard");
+    bob.fish().args(["watch", "--once"]).assert().success();
+
+    for (user, names) in [
+        (&alice, ["outbox.json"].as_slice()),
+        (&bob, ["inbox.json", "seen.json"].as_slice()),
+    ] {
+        for name in names {
+            let path = user.state_file(name);
+            if !path.exists() {
+                continue;
+            }
+            let text = fs::read_to_string(&path).expect("read state");
+            assert!(!text.contains(secret), "{name} leaked plaintext");
+            assert!(
+                !text.contains("test-passphrase"),
+                "{name} leaked a passphrase"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name} has mode {mode:04o}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contacts_add_by_fingerprint_updates_an_existing_entry() {
+    let alice = User::new();
+    let bob = User::new();
+    alice.init("alice");
+    let fingerprint = bob.init("bob");
+    alice.add_contact("bob", &bob);
+
+    alice
+        .fish()
+        .args(["contacts", "add", "bob", &fingerprint])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated contact bob"))
+        .stdout(predicate::str::contains("trusted"));
+
+    alice
+        .fish()
+        .args(["contacts", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("yes"));
+}
+
+#[test]
+fn plain_text_input_reports_a_missing_envelope() {
+    let bob = User::new();
+    bob.init("bob");
+
+    bob.fish()
+        .args(["decrypt", "--print", "just some text"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "no fish envelope found in the input",
+        ));
+}
+
+#[test]
+fn mixed_single_and_split_input_is_ambiguous() {
+    let (alice, bob) = setup();
+    let single = encrypt(&alice, &["encrypt", "-t", "bob", "single message"]);
+    let split = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(5000)]);
+    assert!(split.len() > 1);
+
+    let pasted = format!("{} {}", single[0], split[0]);
+    bob.fish()
+        .args(["decrypt", &pasted])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("more than one encrypted message"));
+
+    let two_singles = format!("{} {}", single[0], single[0]);
+    bob.fish()
+        .args(["decrypt", &two_singles])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("more than one encrypted message"));
 }
