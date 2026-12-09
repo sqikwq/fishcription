@@ -114,7 +114,7 @@ pub struct ContactsAddArgs {
     pub name: String,
 
     /// Public key: armored text, file path or fingerprint
-    #[arg(value_name = "KEY_OR_FILE")]
+    #[arg(value_name = "KEY_OR_FILE", allow_hyphen_values = true)]
     pub key_or_file: String,
 
     /// Discord user id of the contact
@@ -145,6 +145,7 @@ pub struct ContactsTrustArgs {
 #[derive(Debug, Args)]
 pub struct EncryptArgs {
     /// Message text; read from stdin when omitted
+    #[arg(allow_hyphen_values = true)]
     pub text: Option<String>,
 
     /// Encrypt for this contact only
@@ -247,4 +248,49 @@ pub struct ClearClipboardArgs {
     /// Delay in seconds
     #[arg(long, value_name = "SECS")]
     pub secs: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contacts_add_accepts_armored_key_as_a_single_argument() {
+        let armored =
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----";
+        let cli = Cli::try_parse_from(["fish", "contacts", "add", "bob", armored]).expect("parse");
+
+        match cli.command {
+            Commands::Contacts {
+                command: ContactsCommands::Add(args),
+            } => {
+                assert_eq!(args.name, "bob");
+                assert_eq!(args.key_or_file, armored);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encrypt_text_may_start_with_a_hyphen_and_flags_still_parse() {
+        let cli = Cli::try_parse_from(["fish", "encrypt", "-t", "bob", "-hello"])
+            .expect("parse text starting with a hyphen");
+        match cli.command {
+            Commands::Encrypt(args) => {
+                assert_eq!(args.text.as_deref(), Some("-hello"));
+                assert_eq!(args.to.as_deref(), Some("bob"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["fish", "encrypt", "hello", "--no-sign"])
+            .expect("parse a flag after the text");
+        match cli.command {
+            Commands::Encrypt(args) => {
+                assert_eq!(args.text.as_deref(), Some("hello"));
+                assert!(args.no_sign);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

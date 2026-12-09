@@ -58,8 +58,14 @@ impl Envelope {
         let capacity = max_chars - prefix_len;
         debug_assert!(capacity >= MIN_CHUNK_CHARS);
 
+        // Use the canonical equal-sized layout (`ceil(total_len / count)`), the
+        // same one `forced_split` produces: it lets the receiver validate any
+        // single part against `count` and `total_len` without seeing the rest.
+        let chunk_size = total_len.div_ceil(total);
+        debug_assert!(chunk_size <= capacity);
+
         let mut parts = Vec::with_capacity(total);
-        for (offset, chunk) in encoded.as_bytes().chunks(capacity).enumerate() {
+        for (offset, chunk) in encoded.as_bytes().chunks(chunk_size).enumerate() {
             let index = offset + 1;
             let chunk = std::str::from_utf8(chunk)
                 .map_err(|_| Error::InvalidEnvelope("internal base64 encoding error".into()))?;
@@ -360,30 +366,35 @@ pub fn reassemble(parts: &[Parsed]) -> Result<Vec<u8>> {
         .map_err(|err| Error::CorruptedEnvelope(format!("invalid base64 payload: {err}")).into())
 }
 
-/// Validates the canonical chunk layout: parts `1..count-1` share one length
-/// and the last part is no longer than them.
+/// Validates the canonical chunk layout derived from `count` and `total_len`:
+/// `L = ceil(total_len / count)`, parts `1..count-1` have exactly `L` characters
+/// and the last part has between `1` and `L` characters.
 ///
 /// Any subset of parts may be supplied (that is what the inbox stores), so only
-/// present parts are checked. When only the final part is known the layout
-/// cannot be derived yet and validation is deferred.
+/// present parts are checked. Deriving the expected length from the token itself
+/// means a lone truncated part can be rejected immediately, without waiting for
+/// the remaining parts to arrive.
 pub fn validate_part_lengths(
     lengths: &BTreeMap<usize, usize>,
     count: usize,
     total_len: usize,
 ) -> Result<()> {
-    if lengths.is_empty() || count < 2 {
+    if lengths.is_empty() {
         return Ok(());
     }
+    if count < 2 {
+        return Err(
+            Error::CorruptedEnvelope(format!("part count {count} must be at least 2")).into(),
+        );
+    }
+    if total_len % 4 != 0 {
+        return Err(Error::CorruptedEnvelope(format!(
+            "declared payload length {total_len} is not a multiple of 4"
+        ))
+        .into());
+    }
 
-    let full = lengths
-        .iter()
-        .filter(|(index, _)| **index < count)
-        .map(|(_, length)| *length)
-        .max();
-    let Some(full) = full else {
-        // Only the trailing part has been seen so far.
-        return Ok(());
-    };
+    let full = total_len.div_ceil(count);
     if full == 0 {
         return Err(Error::CorruptedEnvelope("a part has an empty payload".into()).into());
     }
@@ -404,6 +415,12 @@ pub fn validate_part_lengths(
     }
 
     for (index, actual) in lengths {
+        if *index == 0 || *index > count {
+            return Err(Error::CorruptedEnvelope(format!(
+                "part index {index} is outside 1..={count}"
+            ))
+            .into());
+        }
         let expected = if *index == count { expected_last } else { full };
         if *actual != expected {
             return Err(Error::CorruptedEnvelope(format!(
@@ -746,6 +763,40 @@ mod tests {
             envelope_len(&parsed),
             parts.iter().map(String::len).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn part_length_validation_uses_the_declared_layout() {
+        // 7224 base64 characters in 4 parts gives L = 1806 for every part.
+        let total_len = 7224usize;
+        let full = total_len.div_ceil(4);
+        assert_eq!(full, 1806);
+
+        validate_part_lengths(&BTreeMap::from([(2usize, full)]), 4, total_len)
+            .expect("a correct middle part");
+
+        let error = validate_part_lengths(&BTreeMap::from([(2usize, full - 9)]), 4, total_len)
+            .expect_err("a truncated middle part must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "corrupted envelope: part 2/4 has {} characters, expected {full}",
+                full - 9
+            )
+        );
+
+        // The final part is allowed to be shorter, but not longer, than L.
+        validate_part_lengths(&BTreeMap::from([(4usize, full)]), 4, total_len)
+            .expect("a correct final part");
+        assert!(
+            validate_part_lengths(&BTreeMap::from([(4usize, full - 1)]), 4, total_len).is_err()
+        );
+        assert!(
+            validate_part_lengths(&BTreeMap::from([(4usize, full + 1)]), 4, total_len).is_err()
+        );
+
+        // A declared length that cannot be base64 must be rejected.
+        assert!(validate_part_lengths(&BTreeMap::from([(1usize, 1806)]), 4, 7225).is_err());
     }
 
     #[test]

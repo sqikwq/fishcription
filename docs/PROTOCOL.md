@@ -42,15 +42,17 @@ Prefiks: `fish1m.`
    zależy od liczby cyfr `n`, `i` (przyjmowanego jako `n`) i `total`, więc liczba
    części jest wyliczana iteracyjnie aż długość prefiksu i pojemność fragmentu
    będą spójne.
-4. Pojemność fragmentu: `max_chars - len(prefix)` znaków base64. Wszystkie
-   części są równe lub krótsze niż `max_chars`.
+4. Fragmenty mają długość kanoniczną `L = ceil(total / n)`; ostatnia część ma
+   `total - L*(n-1)` znaków (od 1 do `L`). Pojemność wynikająca z prefiksu musi
+   być nie mniejsza niż `L`, więc każda część jest nie dłuższa niż `max_chars`.
+   Dzięki temu każdą pojedynczą część można zweryfikować na podstawie samego
+   tokenu (`n` i `total`), bez czekania na pozostałe.
 5. Jeśli `max_chars` nie pozwala na prefiks i co najmniej 32 znaki treści,
    zwracany jest błąd `MessageTooSmall` z minimalnym sensownym limitem.
 
-Dla `split.mode = "always"` używany jest wariant wymuszony: base64 dzielone jest
-na `n >= 2` równych kawałków (`ceil(total / n)`), nawet gdy wiadomość mieści się
-w jednym tokenie. Wybierany jest wariant (podpisany/niepodpisany) o mniejszej
-liczbie części; remis zachowuje podpis.
+Dla `split.mode = "always"` używany jest ten sam układ kanoniczny z `n >= 2`,
+nawet gdy wiadomość mieści się w jednym tokenie. Wybierany jest wariant
+(podpisany/niepodpisany) o mniejszej liczbie części; remis zachowuje podpis.
 
 ### Parsowanie i scalanie
 
@@ -68,8 +70,8 @@ Scalanie (`reassemble`) wymaga:
 - spójnych wartości `n` i `total`,
 - unikalnych indeksów `1..=n`,
 - `total % 4 == 0`,
-- sumy długości chunków równej `total` oraz kanonicznego układu: części
-  `1..=n-1` mają tę samą długość, a ostatnia jest nie dłuższa,
+- kanonicznego układu `L = ceil(total / n)`: każda część `1..=n-1` ma dokładnie
+  `L` znaków, a ostatnia od 1 do `L`; suma długości musi wynosić `total`,
 - poprawnego base64 całości.
 
 Naruszenie długości daje błąd `CorruptedEnvelope` ze wskazaniem części, np.

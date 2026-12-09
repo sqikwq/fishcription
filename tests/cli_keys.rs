@@ -284,3 +284,40 @@ fn secret_key_output_warns_and_does_not_prompt() {
         .success()
         .stderr(predicate::str::contains("never share it"));
 }
+
+#[test]
+fn contacts_add_accepts_armored_key_as_an_argument() {
+    let env = TestEnv::new();
+    env.init();
+    let armored = env.public_key();
+
+    env.fish()
+        .args(["contacts", "add", "bob2", &armored])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Added contact bob2"));
+
+    env.fish()
+        .args(["contacts", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bob2"));
+}
+
+#[test]
+fn contacts_add_still_accepts_a_key_file() {
+    let env = TestEnv::new();
+    env.init();
+    let key_file = env.write_file("bob3.asc", &env.public_key());
+
+    env.fish()
+        .args([
+            "contacts",
+            "add",
+            "bob3",
+            key_file.to_str().expect("utf8 path"),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Added contact bob3"));
+}

@@ -647,3 +647,51 @@ fn mixed_single_and_split_input_is_ambiguous() {
         .code(1)
         .stderr(predicate::str::contains("more than one encrypted message"));
 }
+
+#[test]
+fn truncated_middle_part_is_rejected_immediately() {
+    let (alice, bob) = setup();
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", &pseudo_text(9000)]);
+    assert!(
+        lines.len() >= 3,
+        "expected several parts, got {}",
+        lines.len()
+    );
+
+    let middle = lines[1].clone();
+    let truncated = middle[..middle.len() - 9].to_string();
+    let part_count = lines.len();
+
+    bob.fish()
+        .args(["decrypt", &truncated])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(format!("part 2/{part_count}")))
+        .stderr(predicate::str::contains("characters, expected"));
+    assert!(
+        !bob.state_file("inbox.json").exists(),
+        "a rejected part must not be stored"
+    );
+
+    // The correct part is accepted and reported as stored.
+    bob.fish()
+        .args(["decrypt", &middle])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stored part 2/"));
+    let inbox = fs::read_to_string(bob.state_file("inbox.json")).expect("read inbox");
+    assert!(inbox.contains(&middle), "the good part must be stored");
+
+    // A truncated retry of the same index must not overwrite the good copy.
+    bob.fish()
+        .args(["decrypt", &truncated])
+        .assert()
+        .failure()
+        .code(1);
+    let inbox_after = fs::read_to_string(bob.state_file("inbox.json")).expect("read inbox");
+    assert!(
+        inbox_after.contains(&middle),
+        "the stored part was overwritten by a truncated copy"
+    );
+}
