@@ -79,6 +79,48 @@ pub enum Error {
     #[error("invalid ciphertext: {0}")]
     InvalidCiphertext(String),
 
+    #[error("the message is empty; pass it as an argument or through stdin")]
+    EmptyMessage,
+
+    #[error(
+        "no ciphertext found; pass it as an argument, copy it to the clipboard, \
+         or pipe it on stdin"
+    )]
+    NoCiphertext,
+
+    #[error("more than one encrypted message found; decrypt one message at a time")]
+    AmbiguousCiphertext,
+
+    #[error(
+        "the message is not signed but `security.require_known_signer` is enabled; \
+         run `fish config set security.require_known_signer false` to accept it"
+    )]
+    UnsignedMessageRejected,
+
+    #[error(
+        "the message is signed by an unknown key ({fingerprint}); add it with \
+         `fish contacts add NAME KEY_OR_FILE`"
+    )]
+    UnknownSigner { fingerprint: String },
+
+    #[error("no contacts yet; add one with `fish contacts add NAME KEY_OR_FILE`")]
+    NoContacts,
+
+    #[error(
+        "several contacts are known; choose one with `-t NAME` (available: {})",
+        names.join(", ")
+    )]
+    MultipleContacts { names: Vec<String> },
+
+    #[error(
+        "clipboard is not available: {0}; set FISH_CLIPBOARD_FILE to a file path \
+         or install xclip/wl-clipboard"
+    )]
+    NoClipboard(String),
+
+    #[error("cannot read state file: {0}")]
+    InvalidStateFile(String),
+
     #[error("`{0}` is not implemented yet")]
     NotImplemented(&'static str),
 }

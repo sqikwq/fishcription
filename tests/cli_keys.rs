@@ -254,13 +254,13 @@ fn contacts_reject_private_keys() {
 }
 
 #[test]
-fn unimplemented_commands_still_exit_two() {
+fn encrypt_requires_an_identity() {
     let env = TestEnv::new();
 
     env.fish()
         .args(["encrypt", "hello"])
         .assert()
         .failure()
-        .code(2)
-        .stderr(predicate::str::contains("not implemented"));
+        .code(1)
+        .stderr(predicate::str::contains("no identity"));
 }

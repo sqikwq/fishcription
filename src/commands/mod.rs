@@ -1,11 +1,17 @@
 //! Command implementations.
 
+pub mod capacity;
+pub mod clear_clipboard;
+pub mod common;
 pub mod config;
 pub mod contacts;
+pub mod decrypt;
 pub mod doctor;
+pub mod encrypt;
 pub mod init;
 pub mod keys;
-pub mod stubs;
+pub mod next;
+pub mod watch;
 
 use anyhow::Result;
 
@@ -43,11 +49,29 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             }
             Ok(0)
         }
-        Commands::Encrypt { .. } => Err(stubs::not_implemented("encrypt")),
-        Commands::Decrypt { .. } => Err(stubs::not_implemented("decrypt")),
-        Commands::Next => Err(stubs::not_implemented("next")),
-        Commands::Capacity { .. } => Err(stubs::not_implemented("capacity")),
-        Commands::Watch { .. } => Err(stubs::not_implemented("watch")),
-        Commands::ClearClipboard { .. } => Err(stubs::not_implemented("_clear-clipboard")),
+        Commands::Encrypt(args) => {
+            encrypt::run(args)?;
+            Ok(0)
+        }
+        Commands::Decrypt(args) => {
+            decrypt::run(args)?;
+            Ok(0)
+        }
+        Commands::Next => {
+            next::run()?;
+            Ok(0)
+        }
+        Commands::Capacity(args) => {
+            capacity::run(args)?;
+            Ok(0)
+        }
+        Commands::Watch(args) => {
+            watch::run(args)?;
+            Ok(0)
+        }
+        Commands::ClearClipboard(args) => {
+            clear_clipboard::run(args)?;
+            Ok(0)
+        }
     }
 }

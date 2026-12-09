@@ -70,6 +70,41 @@ impl Envelope {
         Ok(Envelope::Multi { id, parts })
     }
 
+    /// Encodes `ciphertext` as a split message with at least two parts.
+    ///
+    /// This backs `split.mode = "always"`: the payload is divided into equally
+    /// sized base64 chunks sharing one id, even when it would fit in a single
+    /// token. Every part is at most `max_chars` characters long.
+    pub fn forced_split(ciphertext: &[u8], max_chars: usize) -> Result<Self> {
+        let encoded = STANDARD.encode(ciphertext);
+        if encoded.is_empty() {
+            return Err(
+                Error::InvalidEnvelope("cannot split an empty payload into parts".into()).into(),
+            );
+        }
+
+        let id = message_id(ciphertext);
+        let total = stable_part_count(encoded.len(), &id, max_chars)?;
+        let prefix = part_prefix_len(&id, total, total);
+        let capacity = max_chars - prefix;
+        debug_assert!(capacity >= MIN_CHUNK_CHARS);
+
+        // Divide the base64 payload into exactly `total` equal chunks; using the
+        // raw capacity would produce a single chunk for tiny payloads.
+        let chunk_size = encoded.len().div_ceil(total);
+        debug_assert!(chunk_size <= capacity);
+
+        let mut parts = Vec::with_capacity(total);
+        for (offset, chunk) in encoded.as_bytes().chunks(chunk_size).enumerate() {
+            let index = offset + 1;
+            let chunk = std::str::from_utf8(chunk)
+                .map_err(|_| Error::InvalidEnvelope("internal base64 encoding error".into()))?;
+            parts.push(format!("{PREFIX_MULTI}{id}.{index}/{total}.{chunk}"));
+        }
+
+        Ok(Envelope::Multi { id, parts })
+    }
+
     /// Number of wire tokens to send.
     pub fn part_count(&self) -> usize {
         match self {
@@ -450,6 +485,28 @@ mod tests {
             error.downcast_ref::<Error>(),
             Some(Error::MessageTooSmall { .. })
         ));
+    }
+
+    #[test]
+    fn forced_split_always_produces_at_least_two_parts() {
+        // A payload that comfortably fits in one token is still split.
+        let data = payload(32);
+        let envelope = Envelope::forced_split(&data, 2000).expect("forced split");
+
+        let Envelope::Multi { id, parts } = &envelope else {
+            panic!("expected a split envelope");
+        };
+        assert_eq!(id.len(), ID_LEN);
+        assert!(parts.len() >= 2);
+        for part in parts {
+            assert!(part.len() <= 2000, "part length {}", part.len());
+        }
+
+        let parsed: Vec<Parsed> = parts
+            .iter()
+            .map(|part| parse(part).expect("parse"))
+            .collect();
+        assert_eq!(reassemble(&parsed).expect("reassemble"), data);
     }
 
     #[test]

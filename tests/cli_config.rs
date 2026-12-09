@@ -180,14 +180,15 @@ fn doctor_reports_ok_when_directories_and_clipboard_work() {
 }
 
 #[test]
-fn encrypt_stub_exits_with_code_two() {
+fn encrypt_without_identity_fails() {
     let env = TestEnv::new();
 
     env.fish()
-        .arg("encrypt")
+        .args(["encrypt", "hello"])
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("not implemented"));
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("no identity"));
 }
 
 #[test]
