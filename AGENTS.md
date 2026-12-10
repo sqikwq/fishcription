@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Start nowej sesji
+
+- Najpierw przeczytaj `docs/STATE.md` — aktualny stan projektu, architektura, weryfikacja, znane ograniczenia i następne kroki.
+
 ## Zasady pracy z repozytorium
 
 - Repozytorium: `git@github.com:sqikwq/fishcription.git` (branch `main`).
