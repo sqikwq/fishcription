@@ -147,3 +147,19 @@ porównanie ignoruje spacje, myślniki i wielkość liter. Zmiana fingerprintu p
 - Pojemność (`fish capacity`) jest szacowana przez realne szyfrowanie tekstu
   o niskiej kompresowalności i wyszukiwanie binarne; to przybliżenie, nie
   gwarancja, ze względu na kompresję.
+
+## Transport (M1)
+
+- Kanałem jest prywatna wiadomość Discord (DM) między botem a użytkownikiem;
+  bot widzi wyłącznie ciphertext `fish1.`/`fish1m.`, nigdy plaintext.
+- Kolejność części jest kolejnością wysyłki; `send` wysyła część 1, 2, ... `n`
+  jako osobne wiadomości. Odbiorca może je odebrać w dowolnej kolejności, bo
+  `reassemble` dopasowuje indeksy i `id`.
+- Gdy Discord nie pozwala botowi na DM (kody API 50278 i 50007), `send` wraca do
+  trybu M0: tokeny na stdout, pierwsza część w schowku, reszta w `outbox.json`.
+  `--strict` wyłącza fallback.
+- `fish discord watch` używa REST pollingu z kursorem `discord.json`
+  (`<channel_id> -> najnowszy przetworzony message_id`); kursor przesuwa się
+  również dla wiadomości bez tokenów, więc nic nie jest przetwarzane dwa razy.
+- Retry HTTP 429 używa `retry_after` z odpowiedzi (maks. 30 s snu na próbę,
+  liczba prób z `discord.max_retries`).

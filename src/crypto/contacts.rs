@@ -25,7 +25,7 @@ pub struct Contact {
     pub fingerprint: String,
     /// Armored public key.
     pub key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discord_id: Option<String>,
     #[serde(default)]
     pub trusted: bool,
@@ -124,6 +124,9 @@ impl Contacts {
         discord_id: Option<String>,
         force: bool,
     ) -> Result<AddOutcome> {
+        if let Some(discord_id) = discord_id.as_deref() {
+            validate_discord_id(discord_id)?;
+        }
         match classify_input(key_input)? {
             KeySource::Fingerprint(fingerprint) => {
                 self.update_by_fingerprint(&fingerprint, discord_id)
@@ -273,6 +276,36 @@ impl Contacts {
         contact.trusted = true;
         self.save()
     }
+
+    /// Stores the Discord user id of a known contact after validating it.
+    pub fn set_discord_id(&mut self, name: &str, discord_id: &str) -> Result<()> {
+        validate_discord_id(discord_id)?;
+        let contact = self
+            .contacts
+            .iter_mut()
+            .find(|contact| contact.name == name)
+            .ok_or_else(|| Error::UnknownContact(name.to_string()))?;
+        contact.discord_id = Some(discord_id.to_string());
+        self.save()
+    }
+
+    /// Discord user id of `name`, when one has been stored.
+    pub fn discord_id(&self, name: &str) -> Option<&str> {
+        self.find(name)
+            .and_then(|contact| contact.discord_id.as_deref())
+    }
+}
+
+/// A Discord snowflake is a 17-20 digit number without leading zeros.
+pub fn validate_discord_id(discord_id: &str) -> Result<()> {
+    let valid = (17..=20).contains(&discord_id.len())
+        && !discord_id.starts_with('0')
+        && discord_id.bytes().all(|byte| byte.is_ascii_digit());
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidDiscordId(discord_id.to_string()).into())
+    }
 }
 
 #[derive(Debug)]
@@ -397,5 +430,54 @@ mod tests {
         assert!(text.contains("trusted = false"));
         let parsed: Contacts = toml::from_str(&text).expect("parse");
         assert_eq!(parsed, contacts);
+    }
+
+    #[test]
+    fn discord_id_roundtrips_and_is_omitted_when_absent() {
+        let with_id = Contacts {
+            contacts: vec![Contact {
+                discord_id: Some("123456789012345678".to_string()),
+                ..contact("Alice", "abcd")
+            }],
+        };
+        let text = toml::to_string_pretty(&with_id).expect("serialize");
+        assert!(text.contains("discord_id = \"123456789012345678\""));
+        let parsed: Contacts = toml::from_str(&text).expect("parse");
+        assert_eq!(parsed, with_id);
+
+        let without_id = Contacts {
+            contacts: vec![contact("Bob", "ef01")],
+        };
+        let text = toml::to_string_pretty(&without_id).expect("serialize");
+        assert!(!text.contains("discord_id"));
+        let parsed: Contacts = toml::from_str(&text).expect("parse");
+        assert_eq!(parsed, without_id);
+    }
+
+    #[test]
+    fn discord_ids_are_validated_as_snowflakes() {
+        for valid in [
+            "12345678901234567",
+            "123456789012345678",
+            "12345678901234567890",
+        ] {
+            validate_discord_id(valid).expect("valid id");
+        }
+
+        for invalid in [
+            "",
+            "1234567890123456",
+            "123456789012345678901",
+            "012345678901234567",
+            "12345678901234567a",
+            "-12345678901234567",
+            "12345 678901234567",
+        ] {
+            let error = validate_discord_id(invalid).expect_err("invalid id");
+            assert!(matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::InvalidDiscordId(_))
+            ));
+        }
     }
 }

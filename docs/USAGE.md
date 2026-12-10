@@ -110,6 +110,71 @@ fish watch --once                 # jedna iteracja
 fish watch --interval-ms 500      # pętla (Ctrl+C kończy)
 ```
 
+## Discord: token i tożsamość bota
+
+`fish send` i `fish discord watch` korzystają z bota Discord przez REST (bez
+gateway/websocket).
+
+```sh
+fish discord token set             # czyta token ze stdin (bez echa w terminalu)
+fish discord token set --token ... # alternatywa; token trafia do historii/ps
+fish discord whoami                # id, username i global_name bota
+fish discord token clear           # usuwa zapisany token (env zostaje)
+```
+
+Token jest brany najpierw z `FISH_DISCORD_TOKEN`, a potem z
+`$FISH_CONFIG_DIR/discord.token` (uprawnienia 0600). Bot musi mieć scope `bot`
+z możliwością wysyłania wiadomości prywatnych. REST polling nie wymaga Message
+Content Intent (ten dotyczy wyłącznie gateway).
+
+## Wysyłanie przez Discord: `fish send`
+
+```sh
+fish send bob "spotkajmy się o 18:00"
+fish send @bob "$(cat dlugi_tekst.txt)" --max 200
+fish send bob "bez kopii" --no-copy
+```
+
+`send` przyjmuje te same flagi co `encrypt` (`--max`, `--no-split`, `--no-copy`,
+`--sign`/`--no-sign`) i stosuje tę samą politykę podpisu i dzielenia. Na Discorda
+trafiają wyłącznie tokeny `fish1.`/`fish1m.` — plaintext nigdy nie opuszcza
+maszyny. Każda część jest wysyłana osobno z opóźnieniem
+`discord.send_delay_ms` (domyślnie 350 ms), a stdout dostaje linie
+`part i/n message_id=... channel_id=...`.
+
+Gdy Discord odmówi DM (kod 50278 — brak wspólnego serwera, kod 50007 — nie można
+wysłać wiadomości), `send` nie przerywa: wypisuje tokeny, kopiuje pierwszą
+część do schowka (zgodnie z `clipboard.copy_after_encrypt` i `--no-copy`) i
+kolejkuje resztę w `outbox.json` (odbiór przez `fish next`). `--strict` wyłącza
+fallback i kończy się błędem. Inne błędy API (401/403/404 oraz 429 po
+wyczerpaniu retry) zawsze kończą się błędem.
+
+## Nasłuch DM: `fish discord watch`
+
+```sh
+fish discord watch --once         # jeden przebieg
+fish discord watch                # pętla co discord.poll_interval_secs
+fish discord watch --interval 2 --print
+fish discord watch --backfill     # przetwórz też historię sprzed pierwszego uruchomienia
+```
+
+`watch` odpytuje kanały DM przez REST (`dm_channels` + `messages_after`) i
+zapisuje kursor w `$FISH_STATE_DIR/discord.json` (0600).
+
+Przy pierwszym uruchomieniu dla kanału bez kursora `watch` **nie przetwarza**
+historii: pobiera tylko najnowszą wiadomość, ustawia na niej kursor i wypisuje
+na stderr `seeded <channel_id> at <message_id> (use --backfill to process
+history)`. Dzięki temu stara korespondencja nie trafia do schowka bez wiedzy
+użytkownika. Aby świadomie odebrać historię (do 50 wiadomości, z paginacją),
+użyj `--backfill`.
+
+`watch` pomija własne wiadomości bota, duplikaty i wiadomości bez tokenów.
+Odszyfrowany plaintext trafia do schowka (`clipboard.copy_after_decrypt`, z
+auto-clear), a na stdout tylko z `--print`. Metadane (kanał, autor, fingerprint,
+verified/trusted) idą na stderr. Wiadomość z niepoprawnym podpisem nie jest
+nigdy pokazywana ani kopiowana. Jednocześnie może działać tylko jeden proces
+`watch` na katalog stanu (blokada pliku).
+
 ## Środowiska bez pulpitu
 
 `FISH_CLIPBOARD_FILE` wskazuje plik używany zamiast systemowego schowka. To

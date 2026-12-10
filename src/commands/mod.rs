@@ -6,16 +6,20 @@ pub mod common;
 pub mod config;
 pub mod contacts;
 pub mod decrypt;
+pub mod discord;
 pub mod doctor;
 pub mod encrypt;
 pub mod init;
 pub mod keys;
 pub mod next;
+pub mod send;
 pub mod watch;
 
 use anyhow::Result;
 
-use crate::cli::{Cli, Commands, ContactsCommands, KeyCommands};
+use crate::cli::{
+    Cli, Commands, ContactsCommands, DiscordCommands, DiscordTokenCommands, KeyCommands,
+};
 
 /// Runs the parsed command line and returns the process exit code.
 pub fn dispatch(cli: Cli) -> Result<u8> {
@@ -49,8 +53,23 @@ pub fn dispatch(cli: Cli) -> Result<u8> {
             }
             Ok(0)
         }
+        Commands::Discord { command } => {
+            match command {
+                DiscordCommands::Whoami => discord::whoami()?,
+                DiscordCommands::Watch(args) => discord::watch(args)?,
+                DiscordCommands::Token { command } => match command {
+                    DiscordTokenCommands::Set(args) => discord::token_set(args)?,
+                    DiscordTokenCommands::Clear => discord::token_clear()?,
+                },
+            }
+            Ok(0)
+        }
         Commands::Encrypt(args) => {
             encrypt::run(args)?;
+            Ok(0)
+        }
+        Commands::Send(args) => {
+            send::run(args)?;
             Ok(0)
         }
         Commands::Decrypt(args) => {

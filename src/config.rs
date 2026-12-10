@@ -21,6 +21,7 @@ pub struct Config {
     pub clipboard: ClipboardConfig,
     pub message: MessageConfig,
     pub split: SplitConfig,
+    pub discord: DiscordConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +100,33 @@ pub enum SplitMode {
     Always,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscordConfig {
+    /// Base URL of the Discord REST API.
+    pub api_base: String,
+    /// How often `fish discord watch` polls for new messages.
+    pub poll_interval_secs: u64,
+    /// Per-request HTTP timeout.
+    pub request_timeout_secs: u64,
+    /// Number of retries after a rate limit response.
+    pub max_retries: u32,
+    /// Delay between consecutive message parts sent to Discord.
+    pub send_delay_ms: u64,
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            api_base: "https://discord.com/api/v10".to_string(),
+            poll_interval_secs: 5,
+            request_timeout_secs: 15,
+            max_retries: 3,
+            send_delay_ms: 350,
+        }
+    }
+}
+
 impl Config {
     /// Loads the configuration, falling back to defaults when the file is absent.
     pub fn load() -> Result<Self> {
@@ -132,6 +160,14 @@ impl Config {
         }
         let text = self.to_toml()?;
         paths::write_private_file(path, text.as_bytes())
+    }
+
+    /// Discord API base URL, with `FISH_DISCORD_API_BASE` taking precedence.
+    pub fn discord_api_base(&self) -> String {
+        resolve_api_base_with(
+            &self.discord.api_base,
+            std::env::var("FISH_DISCORD_API_BASE").ok().as_deref(),
+        )
     }
 
     /// Renders the full configuration as pretty TOML (used by `config list`).
@@ -177,6 +213,14 @@ impl Config {
 
 fn unknown_key(key: &str) -> Error {
     Error::UnknownConfigKey(key.to_string())
+}
+
+fn resolve_api_base_with(configured: &str, env_value: Option<&str>) -> String {
+    env_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| configured.to_string())
 }
 
 fn lookup<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
@@ -259,6 +303,11 @@ mod tests {
         assert_eq!(config.clipboard.clear_after_secs, 0);
         assert_eq!(config.message.max_chars, 2000);
         assert_eq!(config.split.mode, SplitMode::Auto);
+        assert_eq!(config.discord.api_base, "https://discord.com/api/v10");
+        assert_eq!(config.discord.poll_interval_secs, 5);
+        assert_eq!(config.discord.request_timeout_secs, 15);
+        assert_eq!(config.discord.max_retries, 3);
+        assert_eq!(config.discord.send_delay_ms, 350);
     }
 
     #[test]
@@ -297,11 +346,53 @@ mod tests {
             "[clipboard]",
             "[message]",
             "[split]",
+            "[discord]",
         ] {
             assert!(text.contains(section), "missing {section} in:\n{text}");
         }
         assert!(text.contains("mode = \"auto\""));
         assert!(text.contains("clear_after_secs = 0"));
+        assert!(text.contains("api_base = \"https://discord.com/api/v10\""));
+    }
+
+    #[test]
+    fn discord_keys_roundtrip_through_set_and_get() {
+        let mut config = Config::default();
+
+        config
+            .set("discord.api_base", "http://127.0.0.1:9/api/v10")
+            .expect("string");
+        config.set("discord.poll_interval_secs", "1").expect("int");
+        config
+            .set("discord.request_timeout_secs", "7")
+            .expect("int");
+        config.set("discord.max_retries", "0").expect("int");
+        config.set("discord.send_delay_ms", "10").expect("int");
+
+        assert_eq!(
+            config.get("discord.api_base").expect("get"),
+            "http://127.0.0.1:9/api/v10"
+        );
+        assert_eq!(config.discord.poll_interval_secs, 1);
+        assert_eq!(config.discord.request_timeout_secs, 7);
+        assert_eq!(config.discord.max_retries, 0);
+        assert_eq!(config.discord.send_delay_ms, 10);
+    }
+
+    #[test]
+    fn api_base_env_override_wins_when_set_and_non_empty() {
+        assert_eq!(
+            resolve_api_base_with("https://example.test", Some("http://localhost:9")),
+            "http://localhost:9"
+        );
+        assert_eq!(
+            resolve_api_base_with("https://example.test", Some("   ")),
+            "https://example.test"
+        );
+        assert_eq!(
+            resolve_api_base_with("https://example.test", None),
+            "https://example.test"
+        );
     }
 
     #[test]

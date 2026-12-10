@@ -19,7 +19,7 @@ use crate::crypto::{
 };
 use crate::error::Error;
 
-use super::common::{self, Deposit, Scanned, Seen};
+use super::common::{self, Collected, Seen};
 
 pub fn run(args: WatchArgs) -> Result<()> {
     let config = Config::load()?;
@@ -99,19 +99,13 @@ fn process(
     config: &Config,
     helpers: &mut Vec<Child>,
 ) -> Result<String> {
-    let Scanned { singles, parts } = common::scan_envelopes(text);
-    let (ciphertext, from_inbox) = if let Some(single) = singles.into_iter().next() {
-        (single, false)
-    } else if !parts.is_empty() {
-        match common::deposit_parts(&parts)? {
-            Deposit::Complete(ciphertext) => (ciphertext, true),
-            Deposit::Stored { index, have, total } => {
-                eprintln!("stored part {index}/{total} (have {have}/{total})");
-                return Ok(common::sha256_hex(text.as_bytes()));
-            }
+    let (ciphertext, from_inbox) = match common::collect_ciphertext(text)? {
+        Collected::Ciphertext { data, from_inbox } => (data, from_inbox),
+        Collected::Stored { index, have, total } => {
+            eprintln!("stored part {index}/{total} (have {have}/{total})");
+            return Ok(common::sha256_hex(text.as_bytes()));
         }
-    } else {
-        return Ok(common::sha256_hex(text.as_bytes()));
+        Collected::None => return Ok(common::sha256_hex(text.as_bytes())),
     };
 
     let decrypted = decrypt_message(&ciphertext, identity, passphrase)?;

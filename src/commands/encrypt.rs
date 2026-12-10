@@ -1,15 +1,31 @@
 //! `fish encrypt` — encrypt a message for a contact.
+//!
+//! The encryption pipeline is shared with `fish send` through [`prepare`], so
+//! both commands apply exactly the same signing and splitting policy.
 
 use anyhow::Result;
 
 use crate::cli::EncryptArgs;
 use crate::config::{Config, SplitMode};
 use crate::crypto::{
-    encrypt_auto, encrypt_forced, resolve_passphrase, Contacts, EncryptPolicy, Envelope, Identity,
+    encrypt_auto, encrypt_forced, resolve_passphrase, Contact, Contacts, EncryptPolicy, Envelope,
+    Identity,
 };
 use crate::error::Error;
 
 use super::common::{self, Outbox};
+
+/// Everything needed to print, copy or transmit an encrypted message.
+pub struct Prepared {
+    pub contact: Contact,
+    pub envelope: Envelope,
+    pub tokens: Vec<String>,
+    pub signed: bool,
+    pub sign_requested: bool,
+    pub max_chars: usize,
+    pub chars: usize,
+    pub config: Config,
+}
 
 pub fn run(args: EncryptArgs) -> Result<()> {
     let text = common::read_message_text(args.text.clone())?;
@@ -17,6 +33,37 @@ pub fn run(args: EncryptArgs) -> Result<()> {
         return Err(Error::EmptyMessage.into());
     }
 
+    let prepared = prepare(&text, &args)?;
+
+    for token in &prepared.tokens {
+        println!("{token}");
+    }
+
+    print_summary(&prepared);
+
+    // A multi-part output always populates the queue, even with `--no-copy`:
+    // the user may fetch the remaining parts with `fish next` later.
+    if let Envelope::Multi { id, .. } = &prepared.envelope {
+        common::save_outbox(&Outbox::new(id.clone(), prepared.tokens.clone()))?;
+    }
+
+    if prepared.config.clipboard.copy_after_encrypt && !args.no_copy {
+        if let Some(first) = prepared.tokens.first() {
+            let copied = common::copy_or_warn(first);
+            if copied && prepared.envelope.is_split() {
+                eprintln!(
+                    "Part 1/{} copied to clipboard. Run `fish next` for the next part.",
+                    prepared.tokens.len()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Encrypts `text` using the flags from `args` without printing anything.
+pub fn prepare(text: &str, args: &EncryptArgs) -> Result<Prepared> {
     let config = Config::load()?;
     let identity = Identity::load()?;
     let contacts = Contacts::load()?;
@@ -45,9 +92,9 @@ pub fn run(args: EncryptArgs) -> Result<()> {
         allow_split,
     };
     let outcome = if force_split {
-        encrypt_forced(&text, &recipient, signer, &policy)?
+        encrypt_forced(text, &recipient, signer, &policy)?
     } else {
-        encrypt_auto(&text, &recipient, signer, &policy)?
+        encrypt_auto(text, &recipient, signer, &policy)?
     };
 
     let envelope = outcome.envelope;
@@ -56,55 +103,39 @@ pub fn run(args: EncryptArgs) -> Result<()> {
         .iter()
         .map(|token| token.to_string())
         .collect();
-    for token in &tokens {
-        println!("{token}");
-    }
 
-    print_summary(&text, &envelope, outcome.signed, sign, max_chars);
-
-    // A multi-part output always populates the queue, even with `--no-copy`:
-    // the user may fetch the remaining parts with `fish next` later.
-    if let Envelope::Multi { id, .. } = &envelope {
-        common::save_outbox(&Outbox::new(id.clone(), tokens.clone()))?;
-    }
-
-    if config.clipboard.copy_after_encrypt && !args.no_copy {
-        if let Some(first) = tokens.first() {
-            let copied = common::copy_or_warn(first);
-            if copied && envelope.is_split() {
-                eprintln!(
-                    "Part 1/{} copied to clipboard. Run `fish next` for the next part.",
-                    tokens.len()
-                );
-            }
-        }
-    }
-
-    Ok(())
+    Ok(Prepared {
+        contact,
+        envelope,
+        tokens,
+        signed: outcome.signed,
+        sign_requested: sign,
+        max_chars,
+        chars: text.chars().count(),
+        config,
+    })
 }
 
-fn print_summary(
-    text: &str,
-    envelope: &Envelope,
-    signed: bool,
-    sign_requested: bool,
-    max_chars: usize,
-) {
-    let chars = text.chars().count();
-    let status = if signed {
+fn print_summary(prepared: &Prepared) {
+    let status = if prepared.signed {
         "signed"
-    } else if sign_requested {
+    } else if prepared.sign_requested {
         "unsigned; signature dropped to fit"
     } else {
         "unsigned"
     };
+    let max_chars = prepared.max_chars;
 
-    if envelope.is_split() {
+    if prepared.envelope.is_split() {
         eprintln!(
-            "Encrypted {chars} characters -> {} parts, each <= {max_chars} ({status})",
-            envelope.part_count()
+            "Encrypted {} characters -> {} parts, each <= {max_chars} ({status})",
+            prepared.chars,
+            prepared.envelope.part_count()
         );
     } else {
-        eprintln!("Encrypted {chars} characters -> 1 part ({status})");
+        eprintln!(
+            "Encrypted {} characters -> 1 part ({status})",
+            prepared.chars
+        );
     }
 }

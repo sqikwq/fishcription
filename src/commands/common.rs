@@ -359,6 +359,74 @@ pub struct Seen {
     pub last_hash: String,
 }
 
+/// Per-channel cursor for `fish discord watch`: the newest message id processed
+/// in each DM channel. Persisted in `discord.json` inside the state directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscordCursor {
+    #[serde(default)]
+    pub channels: BTreeMap<String, String>,
+}
+
+impl DiscordCursor {
+    pub fn last_seen(&self, channel_id: &str) -> Option<&str> {
+        self.channels.get(channel_id).map(String::as_str)
+    }
+
+    /// Moves the cursor forward, never backwards.
+    pub fn observe(&mut self, channel_id: &str, message_id: &str) {
+        let should_update = match self.channels.get(channel_id) {
+            None => true,
+            Some(current) => newer_snowflake(message_id, current),
+        };
+        if should_update {
+            self.channels
+                .insert(channel_id.to_string(), message_id.to_string());
+        }
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        Ok(read_state(path)?.unwrap_or_default())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        write_state(path, self)
+    }
+}
+
+fn newer_snowflake(candidate: &str, current: &str) -> bool {
+    // Snowflakes are numeric strings: compare numerically when both parse and
+    // fall back to lexicographic order for malformed input. Either way the
+    // cursor is only ever moved forward.
+    let ordering = match (candidate.parse::<u64>(), current.parse::<u64>()) {
+        (Ok(candidate), Ok(current)) => candidate.cmp(&current),
+        _ => candidate.cmp(current),
+    };
+    ordering == std::cmp::Ordering::Greater
+}
+
+pub fn load_discord_cursor() -> Result<DiscordCursor> {
+    DiscordCursor::load_from(&paths::discord_file()?)
+}
+
+pub fn save_discord_cursor(cursor: &DiscordCursor) -> Result<()> {
+    cursor.save_to(&paths::discord_file()?)
+}
+
+/// What free-form text contained in terms of fish envelopes.
+#[derive(Debug)]
+pub enum Collected {
+    /// No envelope at all.
+    None,
+    /// Some parts of a split message were stored, but it is not complete yet.
+    Stored {
+        index: usize,
+        have: usize,
+        total: usize,
+    },
+    /// A complete ciphertext, ready to decrypt.
+    Ciphertext { data: Vec<u8>, from_inbox: bool },
+}
+
 /// Ciphertext candidates found in free-form text.
 #[derive(Debug, Default)]
 pub struct Scanned {
@@ -377,6 +445,30 @@ pub fn scan_envelopes(text: &str) -> Scanned {
         }
     }
     scanned
+}
+
+/// Turns free-form text into ciphertext, storing split parts in the inbox.
+pub fn collect_ciphertext(text: &str) -> Result<Collected> {
+    let Scanned { singles, parts } = scan_envelopes(text);
+
+    if let Some(single) = singles.into_iter().next() {
+        return Ok(Collected::Ciphertext {
+            data: single,
+            from_inbox: false,
+        });
+    }
+
+    if !parts.is_empty() {
+        return match deposit_parts(&parts)? {
+            Deposit::Complete(data) => Ok(Collected::Ciphertext {
+                data,
+                from_inbox: true,
+            }),
+            Deposit::Stored { index, have, total } => Ok(Collected::Stored { index, have, total }),
+        };
+    }
+
+    Ok(Collected::None)
 }
 
 /// Adds parsed parts to the inbox, reassembling once every part is present.
@@ -477,5 +569,52 @@ fn remove_state(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err).with_context(|| format!("cannot remove {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn discord_cursor_roundtrips_and_moves_forward_only() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("discord.json");
+        let mut cursor = DiscordCursor::default();
+
+        cursor.observe("100", "200");
+        cursor.observe("100", "150");
+        cursor.observe("101", "300");
+
+        assert_eq!(cursor.last_seen("100"), Some("200"));
+        assert_eq!(cursor.last_seen("101"), Some("300"));
+
+        cursor.save_to(&path).expect("save");
+        let loaded = DiscordCursor::load_from(&path).expect("load");
+        assert_eq!(loaded, cursor);
+    }
+
+    #[test]
+    fn discord_cursor_ignores_corrupted_state() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("discord.json");
+        std::fs::write(&path, "{ not json").expect("write");
+
+        let error = DiscordCursor::load_from(&path).expect_err("must reject");
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::InvalidStateFile(_))
+        ));
+    }
+
+    #[test]
+    fn discord_cursor_compares_snowflakes_numerically() {
+        let mut cursor = DiscordCursor::default();
+        // Lexicographically "9..." would be "greater" than "10..." but these
+        // are numeric snowflakes.
+        cursor.observe("1", "9");
+        cursor.observe("1", "10");
+        assert_eq!(cursor.last_seen("1"), Some("10"));
     }
 }

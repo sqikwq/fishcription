@@ -336,7 +336,7 @@ pub fn reassemble(parts: &[Parsed]) -> Result<Vec<u8>> {
         }
     }
 
-    if total_len % 4 != 0 {
+    if !total_len.is_multiple_of(4) {
         return Err(Error::CorruptedEnvelope(format!(
             "declared payload length {total_len} is not a multiple of 4"
         ))
@@ -387,7 +387,7 @@ pub fn validate_part_lengths(
             Error::CorruptedEnvelope(format!("part count {count} must be at least 2")).into(),
         );
     }
-    if total_len % 4 != 0 {
+    if !total_len.is_multiple_of(4) {
         return Err(Error::CorruptedEnvelope(format!(
             "declared payload length {total_len} is not a multiple of 4"
         ))

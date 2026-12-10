@@ -9,5 +9,6 @@ pub mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod crypto;
+pub mod discord;
 pub mod error;
 pub mod paths;

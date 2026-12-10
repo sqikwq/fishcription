@@ -35,8 +35,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: ContactsCommands,
     },
+    /// Inspect the Discord bot account and manage its token
+    Discord {
+        #[command(subcommand)]
+        command: DiscordCommands,
+    },
     /// Encrypt a message for a contact
     Encrypt(EncryptArgs),
+    /// Encrypt a message and send it to a contact over Discord
+    Send(SendArgs),
     /// Decrypt a message from a contact
     Decrypt(DecryptArgs),
     /// Print and copy the next queued part of the current outgoing message
@@ -140,6 +147,87 @@ pub struct ContactsTrustArgs {
     /// Expected fingerprint; refuses to trust when it does not match
     #[arg(long, value_name = "FP")]
     pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiscordCommands {
+    /// Print the bot account the stored token belongs to
+    Whoami,
+    /// Watch Discord DMs for encrypted messages
+    Watch(DiscordWatchArgs),
+    /// Manage the stored bot token
+    Token {
+        #[command(subcommand)]
+        command: DiscordTokenCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiscordTokenCommands {
+    /// Read and store a bot token (stdin, or --token)
+    Set(DiscordTokenSetArgs),
+    /// Remove the stored bot token
+    Clear,
+}
+
+#[derive(Debug, Args)]
+pub struct DiscordTokenSetArgs {
+    /// Bot token; read from stdin when omitted (recommended)
+    #[arg(long, value_name = "TOKEN")]
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DiscordWatchArgs {
+    /// Poll interval in seconds (defaults to discord.poll_interval_secs)
+    #[arg(long, value_name = "SECS")]
+    pub interval: Option<u64>,
+
+    /// Process pending messages once and exit
+    #[arg(long)]
+    pub once: bool,
+
+    /// Print the plaintext to stdout (it is still copied to the clipboard)
+    #[arg(long)]
+    pub print: bool,
+
+    /// Process existing DM history when a channel has no cursor yet
+    #[arg(long)]
+    pub backfill: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Recipient contact name; a leading `@` is accepted
+    pub recipient: String,
+
+    /// Message text; read from stdin when omitted
+    #[arg(allow_hyphen_values = true)]
+    pub text: Option<String>,
+
+    /// Do not sign the message
+    #[arg(long, conflicts_with = "sign")]
+    pub no_sign: bool,
+
+    /// Sign the message even when signing is disabled in the configuration
+    #[arg(long)]
+    pub sign: bool,
+
+    /// Do not copy the ciphertext to the clipboard
+    #[arg(long)]
+    pub no_copy: bool,
+
+    /// Never split the output, even when it exceeds the size limit
+    #[arg(long)]
+    pub no_split: bool,
+
+    /// Override the maximum number of characters per message
+    #[arg(long, value_name = "N")]
+    pub max: Option<u64>,
+
+    /// Fail instead of falling back to the clipboard when Discord rejects the DM
+    #[arg(long)]
+    pub strict: bool,
 }
 
 #[derive(Debug, Args)]

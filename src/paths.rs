@@ -19,6 +19,7 @@ pub const CONTACTS_FILE_NAME: &str = "contacts.toml";
 pub const OUTBOX_FILE_NAME: &str = "outbox.json";
 pub const INBOX_FILE_NAME: &str = "inbox.json";
 pub const SEEN_FILE_NAME: &str = "seen.json";
+pub const DISCORD_FILE_NAME: &str = "discord.json";
 
 fn env_path(name: &str) -> Option<PathBuf> {
     env::var_os(name)
@@ -88,6 +89,10 @@ pub fn inbox_file() -> Result<PathBuf> {
 
 pub fn seen_file() -> Result<PathBuf> {
     state_path(SEEN_FILE_NAME)
+}
+
+pub fn discord_file() -> Result<PathBuf> {
+    state_path(DISCORD_FILE_NAME)
 }
 
 /// Ensures a directory exists, creating it (and parents) when missing.

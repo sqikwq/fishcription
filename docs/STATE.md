@@ -1,7 +1,7 @@
 # Stan projektu — fishcryption (handoff)
 
 > Dokument dla nowej sesji bez pamięci kontekstu. Ostatnia aktualizacja: 2026-12-10.
-> Stan kodu: `5976359` + ten commit dokumentacyjny. Branch: `main`, remote: `git@github.com:sqikwq/fishcription.git`.
+> Stan kodu: M0 + transport Discord M1 (branch `laptop`). Remote: `git@github.com:sqikwq/fishcription.git`.
 
 ## 1. Cel produktu
 
@@ -11,7 +11,8 @@ CLI `fish` (Linux, Rust) do szyfrowania/odszyfrowywania wiadomości PGP, które 
 - po zaszyfrowaniu **automatyczne kopiowanie do schowka**,
 - podpis **domyślnie włączony**, automatycznie wyłączany, gdy powoduje przekroczenie limitu lub więcej części,
 - `clipboard.clear_after_secs` domyślnie `0` (nigdy), konfigurowalne i zapamiętywane,
-- **M0 = bez integracji z Discordem** (tylko schowek). Bot/transport Discord to M1.
+- **M0** = bez integracji z Discordem (tylko schowek). **M1** = transport Discord
+  (bot, REST polling) zaimplementowany; szczegóły w §10.1.
 
 Decyzje: Rust (jeden binarny plik), rPGP 0.22 (MSRV 1.88), Ed25519 + Curve25519, AES-256, kompresja ZIP, base64 standard (nie URL-safe — `_` psuje kursywę w Markdownie Discorda).
 
@@ -20,7 +21,7 @@ Decyzje: Rust (jeden binarny plik), rPGP 0.22 (MSRV 1.88), Ed25519 + Curve25519,
 ```bash
 cd /home/house/fishcryption
 cargo build                 # binarka: target/debug/fish
-cargo test                  # 103 testy
+cargo test                  # 139 testów
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
 
 export FISH_PASSPHRASE=test               # bez promptu (testy/CI)
@@ -33,6 +34,10 @@ fish key export --public > alice.asc
 fish contacts add bob bob.asc             # armored działa też inline w argumencie
 fish encrypt -t bob "hello"               # wypisuje token, kopiuje 1. część
 fish decrypt --print "<token>"            # dokładne bajty + kopiowanie
+fish contacts add bob bob.asc --discord-id 123456789012345678
+fish discord token set                    # token bota ze stdin
+fish send @bob "hello"                    # szyfruje i wysyła DM
+fish discord watch --once                 # odbiera DM (REST polling)
 ```
 
 Pełne przykłady: `docs/USAGE.md`. Protokół koperty: `docs/PROTOCOL.md`.
@@ -47,6 +52,9 @@ src/
   config.rs          Config (TOML, dot-path get/set, typowanie po istniejącej wartości)
   paths.rs           FISH_* → XDG_* → ~; write_private_file (0600, tmp+rename)
   error.rs           Error (thiserror) + exit_code (obecnie zawsze 1 poza --help)
+  discord/
+    api.rs           blocking ureq client: DiscordApi trait, HttpDiscord, DTO, 429 retry
+    token.rs         token z FISH_DISCORD_TOKEN lub discord.token (0600), walidacja
   clipboard/         trait Clipboard; file.rs (FISH_CLIPBOARD_FILE), arboard_backend.rs
   crypto/
     identity.rs      keygen/load/save, fingerprint, armored export
@@ -55,10 +63,12 @@ src/
     envelope.rs      fish1/fish1m, split, parse, reassemble, walidacja długości
     message.rs       encrypt_raw/encrypt_auto/encrypt_forced, decrypt + weryfikacja podpisów
     capacity.rs      estymacja pojemności (binary search, margines 16, sufit 8192)
-  commands/          init, keys, contacts, encrypt, decrypt, next, capacity, watch,
-                     clear_clipboard, config, doctor, common (kolejki stanu, locki, schowek)
-tests/               cli_config, cli_keys, cli_encrypt, cli_capacity,
+  commands/          init, keys, contacts, encrypt, send, decrypt, next, capacity, watch,
+                     discord (whoami/token/watch), clear_clipboard, config, doctor,
+                     common (kolejki stanu, locki, schowek, kursor discord.json)
+tests/               cli_config, cli_keys, cli_encrypt, cli_capacity, cli_discord,
                      cli_clear_clipboard, crypto_roundtrip, envelope, clipboard_file
+                     (+ common: mock serwer HTTP na TcpListener, zero zależności)
 ```
 
 ## 4. Format koperty (zaimplementowany)
@@ -92,6 +102,10 @@ tests/               cli_config, cli_keys, cli_encrypt, cli_capacity,
 | `key show/export` | armored; sekret zawsze zaszyfrowany hasłem, ostrzeżenie na stderr, bez fałszywego promptu |
 | `contacts add` | armored inline lub plik; 40-hex fingerprint aktualizuje istniejący wpis (auto-trust); duplikat nazwy bez `--force` = błąd; zmiana klucza → `trusted=false` |
 | `encrypt` | tekst z arg/stdin; odbiorca `-t` lub jedyny kontakt; auto-podpis; `--max`, `--no-split`, `--no-copy`; tokeny na stdout, podsumowanie na stderr; pierwsza część do schowka, reszta w `outbox.json` |
+| `send <name/@name>` | jak `encrypt` + wysyłka tokenów przez DM bota (open_dm → send_message, delay `discord.send_delay_ms`); fallback 50278/50007 do schowka/outbox, `--strict` go wyłącza; bot nie widzi plaintextu |
+| `discord whoami` | id/username/global_name bota; wymaga tokenu |
+| `discord token set/clear` | token ze stdin lub `--token`, zapis 0600; clear usuwa tylko plik |
+| `discord watch` | REST polling DM; przy braku kursora tylko seed najnowszej wiadomości (`seeded ... use --backfill`), historia wyłącznie z `--backfill`; kursor `discord.json`, pomija bota/duplikaty/brak tokenu; plaintext do schowka, na stdout tylko `--print`; `--once`, `--interval`; blokada jednego procesu |
 | `next` | wypisuje + kopiuje kolejną część z `outbox.json`, po ostatniej usuwa plik |
 | `decrypt` | arg → schowek → stdin; zbiera części w `inbox.json` (jedna wiadomość naraz); `--print` nie zmienia bajtów i nie wyłącza kopiowania; auto-clear przez `_clear-clipboard` |
 | `capacity` | estymacja dla odbiorcy; `--sign/--no-sign`; sufit → „at least 8192” |
@@ -118,15 +132,33 @@ clear_after_secs = 0
 max_chars = 2000
 [split]
 mode = "auto"   # auto | never | always
+[discord]
+api_base = "https://discord.com/api/v10"
+poll_interval_secs = 5
+request_timeout_secs = 15
+max_retries = 3
+send_delay_ms = 350
 ```
 
+`FISH_DISCORD_API_BASE` ma pierwszeństwo nad `discord.api_base` (testy, mock).
+Token: `FISH_DISCORD_TOKEN` → `discord.token` (0600).
+
 Ścieżki: `$FISH_CONFIG_DIR` → `$XDG_CONFIG_HOME/fish` → `~/.config/fish`; stan: `$FISH_STATE_DIR` → `$XDG_STATE_HOME/fish` → `~/.local/state/fish`.
-Pliki: `config.toml`, `identity.sec.asc`, `identity.pub.asc`, `contacts.toml`, `outbox.json`, `inbox.json`, `seen.json` — wszystkie 0600, zapis atomowy (tmp+rename), blokady `fs2` na inbox/outbox.
+Pliki: `config.toml`, `identity.sec.asc`, `identity.pub.asc`, `contacts.toml`,
+`discord.token`, `outbox.json`, `inbox.json`, `seen.json`, `discord.json` — dane
+zapisywane są 0600 i atomowo (tmp+rename); katalog stanu ma blokady `fs2` na
+inbox/outbox oraz osobną blokadę `.discord-watch.lock` dla `discord watch`.
 
 ## 8. Weryfikacja (dowody)
 
 - `cargo fmt --check` — OK; `cargo clippy --all-targets -- -D warnings` — czysto.
-- `cargo test` — **103 testy, 0 failed** (41 lib + 62 integracyjne), dwa przebiegi bez flaky.
+- `cargo test --no-fail-fast` — **139 testów, 0 failed** (61 lib + 78 integracyjne:
+  cli_capacity 3, cli_clear_clipboard 2, cli_config 11, cli_discord 17,
+  cli_encrypt 26, cli_keys 9, clipboard_file 3, crypto_roundtrip 4, envelope 3).
+- Discord testy bez sieci: `tests/common::MockDiscord` to prosty serwer HTTP na
+  `TcpListener` (bez nowych zależności); `send` sprawdza wysyłkę wszystkich części
+  i fallback 50278, `discord watch` — odszyfrowanie do schowka, kursor, pomijanie
+  bota i brak powtórzeń.
 - Smoke end-to-end: roundtrip PL/emoji bajt-w-bajt; 5000 B → 4 części ≤ 2000; scalanie w odwrotnej kolejności; obcięta część → exit 1 i brak wpisu w inboxie; `next` wydaje różne części; uprawnienia 600; `capacity` 1337 znaków przy limicie 2000.
 - Brak sekretów/`target/` w gicie; `README.md` nietknięty.
 
@@ -138,11 +170,28 @@ Pliki: `config.toml`, `identity.sec.asc`, `identity.pub.asc`, `contacts.toml`, `
 4. **`--sign` może zostać zdjęty** na rzecz mniejszej liczby części — zgodne z wymaganiem, ale warto doprecyzować w `--help`.
 5. **Auto-clear**: proces potomny odporny na zmianę schowka (hash), ale brak gwarancji przy zabiciu procesu.
 6. **Blokady `flock` są doradcze** — chronią procesy `fish`, nie zewnętrzne edytory plików.
-7. **M0 bez Discorda** — brak `send`/`discord watch`; transport to ręczne wklejanie ciphertextu.
+7. **Discord: polling zamiast gateway** — `discord watch` odpytuje REST co
+   `poll_interval_secs`; brak websocketów, więc opóźnienie i większy ruch.
+   Zakładamy, że `messages_after` zwraca wiadomości rosnąco (tak robi Discord);
+   kursor przesuwa się po `message_id` i nigdy wstecz.
+8. **Token bez keyringu** — `FISH_DISCORD_TOKEN` albo plik 0600; brak integracji
+   z systemowym keyringiem.
+9. **Fallback po częściowej wysyłce** — jeśli błąd 50278/50007 wystąpi po
+   wysłaniu kilku części, fallback wypisuje/kopiuje pozostałe części; wysłane
+   wcześniej części mogą wymagać ręcznego pominięcia.
+10. **Rate limity** — 429 jest retryowane z `retry_after` (max 30 s), ale przy
+    długich seriach części nadal możliwe są opóźnienia.
+11. **Historia przed pierwszym uruchomieniem** — `discord watch` seeduje kursor
+    najnowszą wiadomością i nie odbiera starszej historii bez jawnego
+    `--backfill`; to celowe, żeby stara korespondencja nie trafiała do schowka
+    automatycznie.
 
 ## 10. Następne kroki (M1+)
 
-1. **Transport Discord** (ciphertext only): token bota w env/keyring, `fish send @user`, `fish discord watch`; bot nigdy nie widzi plaintextu; fallback do schowka przy braku wspólnego serwera (błąd 50278).
+1. **Transport Discord (M1) — zaimplementowany**: token w env/pliku 0600,
+   `fish send @user`, `fish discord watch`, fallback 50278/50007 do schowka.
+   Kolejne kroki M1: keyring, paginacja potwierdzona na prawdziwym API,
+   ewentualny gateway/websocket, potwierdzenie odbioru (read receipts).
 2. **Pakowanie**: `cargo install --path .`, release build, `.deb`/AUR, uzupełnienie `README` (użytkownik zabronił modyfikować obecny `README.md` — najpierw zapytać).
 3. **UX**: potwierdzenie `--sign` w helpie, ewentualny `--no-print` dla `watch`, wiele oczekujących wiadomości w inboxie.
 4. **Bezpieczeństwo**: opcjonalny replay-protection (timestamp w podpisanym plaintextcie), pinning fingerprintów przy każdej weryfikacji, testy property-based limitu znaków.

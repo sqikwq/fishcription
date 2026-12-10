@@ -138,6 +138,34 @@ pub enum Error {
 
     #[error("cannot read state file: {0}")]
     InvalidStateFile(String),
+
+    #[error("no Discord bot token found; set FISH_DISCORD_TOKEN or run `fish discord token set`")]
+    DiscordMissingToken,
+
+    #[error("the Discord bot token has an invalid format")]
+    DiscordInvalidToken,
+
+    #[error(
+        "Discord API error (HTTP {status}, code {}): {message}",
+        code.map(|value| value.to_string()).unwrap_or_else(|| "unknown".to_string())
+    )]
+    DiscordApi {
+        status: u16,
+        code: Option<i64>,
+        message: String,
+    },
+
+    #[error("cannot reach the Discord API: {0}")]
+    DiscordNetwork(String),
+
+    #[error("invalid Discord user id `{0}`; expected 17-20 digits without a leading zero")]
+    InvalidDiscordId(String),
+
+    #[error(
+        "contact `{0}` has no Discord user id; run `fish contacts add {0} KEY_OR_FILE \
+         --discord-id <id>` to add one"
+    )]
+    MissingDiscordId(String),
 }
 
 /// Maps an error to the process exit code used by the binary.
