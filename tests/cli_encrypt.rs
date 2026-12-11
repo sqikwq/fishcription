@@ -482,6 +482,9 @@ fn watch_once_reassembles_parts_pasted_together() {
     let text = pseudo_text(5000);
     let lines = encrypt(&alice, &["encrypt", "-t", "bob", &text]);
     assert!(lines.len() > 1);
+    // A long message may drop its signature to save a part; accept that here so
+    // the test stays about reassembly rather than signature policy.
+    bob.config_set("security.require_known_signer", "false");
 
     fs::write(&bob.clipboard_file, lines.join(" ")).expect("seed clipboard");
     let output = bob.run(&["watch", "--once"]);
@@ -511,6 +514,61 @@ fn watch_does_not_repeat_failed_content() {
         "second pass must not repeat the error: {}",
         String::from_utf8_lossy(&second.stderr)
     );
+}
+
+#[test]
+fn watch_rejects_unsigned_messages_by_default() {
+    let (alice, bob) = setup();
+    let lines = encrypt(
+        &alice,
+        &["encrypt", "--no-sign", "-t", "bob", "unsigned watch"],
+    );
+    fs::write(&bob.clipboard_file, &lines[0]).expect("seed clipboard");
+
+    let output = bob.run(&["watch", "--once"]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "rejected plaintext was printed");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not signed"));
+    assert_eq!(
+        bob.clipboard_text(),
+        lines[0],
+        "rejected plaintext was copied"
+    );
+}
+
+#[test]
+fn watch_rejects_unknown_signers_unless_allowed() {
+    let alice = User::new();
+    alice.init("alice");
+    let carol = User::new();
+    carol.init("carol");
+    carol.add_contact("alice", &alice);
+    let lines = encrypt(&carol, &["encrypt", "-t", "alice", "from carol"]);
+    fs::write(&alice.clipboard_file, &lines[0]).expect("seed clipboard");
+
+    let output = alice.run(&["watch", "--once"]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "unknown signer was delivered");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown key"));
+    assert!(stderr.contains("--allow-unknown-signer"));
+    assert_eq!(alice.clipboard_text(), lines[0]);
+
+    fs::remove_file(alice.state_file("seen.json")).expect("reset seen");
+    let output = alice.run(&["watch", "--once", "--allow-unknown-signer"]);
+    assert_eq!(expect_stdout(output), "from carol");
+}
+
+#[test]
+fn watch_no_print_still_copies() {
+    let (alice, bob) = setup();
+    let lines = encrypt(&alice, &["encrypt", "-t", "bob", "silent copy"]);
+    fs::write(&bob.clipboard_file, &lines[0]).expect("seed clipboard");
+
+    let output = bob.run(&["watch", "--once", "--no-print"]);
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "--no-print wrote to stdout");
+    assert_eq!(bob.clipboard_text(), "silent copy");
 }
 
 #[test]
@@ -607,6 +665,53 @@ fn contacts_add_by_fingerprint_updates_an_existing_entry() {
         .assert()
         .success()
         .stdout(predicate::str::contains("yes"));
+}
+
+#[test]
+fn replaced_contact_key_is_verified_but_untrusted() {
+    let bob = User::new();
+    bob.init("bob");
+    let old_alice = User::new();
+    old_alice.init("alice");
+    bob.add_contact("alice", &old_alice);
+    bob.fish()
+        .args(["contacts", "trust", "alice"])
+        .assert()
+        .success();
+
+    // Alice rotated her key; Bob replaces the pinned contact key.
+    let new_alice = User::new();
+    new_alice.init("alice");
+    new_alice.add_contact("bob", &bob);
+    let key_file = bob.write_file("alice-new.asc", &new_alice.public_key());
+    bob.fish()
+        .args([
+            "contacts",
+            "add",
+            "alice",
+            key_file.to_str().expect("utf8 path"),
+            "--force",
+        ])
+        .assert()
+        .success();
+
+    bob.fish()
+        .args(["contacts", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alice"))
+        .stdout(predicate::str::contains("no"));
+
+    let lines = encrypt(
+        &new_alice,
+        &["encrypt", "-t", "bob", "after rotation", "--no-copy"],
+    );
+    bob.fish()
+        .args(["decrypt", "--print", &lines[0]])
+        .assert()
+        .success()
+        .stdout("after rotation")
+        .stderr(predicate::str::contains("untrusted contact"));
 }
 
 #[test]

@@ -14,9 +14,7 @@ use pgp::types::Password;
 use crate::cli::WatchArgs;
 use crate::clipboard::{self, Clipboard};
 use crate::config::Config;
-use crate::crypto::{
-    decrypt as decrypt_message, format_fingerprint, resolve_passphrase, Decrypted, Identity,
-};
+use crate::crypto::{decrypt as decrypt_message, resolve_passphrase, Identity};
 use crate::error::Error;
 
 use super::common::{self, Collected, Seen};
@@ -38,6 +36,7 @@ pub fn run(args: WatchArgs) -> Result<()> {
             &identity,
             &passphrase,
             &config,
+            &args,
             &mut seen,
             &mut helpers,
         ) {
@@ -61,6 +60,7 @@ fn poll_once(
     identity: &Identity,
     passphrase: &Password,
     config: &Config,
+    args: &WatchArgs,
     seen: &mut Seen,
     helpers: &mut Vec<Child>,
 ) -> Result<()> {
@@ -77,7 +77,9 @@ fn poll_once(
     // Whether processing succeeds or fails, remember the clipboard content so
     // the same broken copy is not retried on every interval. Clipboard read
     // errors above intentionally do not update the hash.
-    let processed = match process(&text, clipboard, identity, passphrase, config, helpers) {
+    let processed = match process(
+        &text, clipboard, identity, passphrase, config, args, helpers,
+    ) {
         Ok(processed) => processed,
         Err(err) => {
             seen.last_hash = hash;
@@ -97,6 +99,7 @@ fn process(
     identity: &Identity,
     passphrase: &Password,
     config: &Config,
+    args: &WatchArgs,
     helpers: &mut Vec<Child>,
 ) -> Result<String> {
     let (ciphertext, from_inbox) = match common::collect_ciphertext(text)? {
@@ -114,14 +117,14 @@ fn process(
         common::clear_inbox()?;
     }
 
-    if decrypted.signature_invalid {
-        // Never show or copy a message whose signature on a known key failed.
-        eprintln!("warning: invalid signature: the message may have been modified");
+    // A rejected signature means the plaintext is never shown or copied.
+    if !common::signature_allows_delivery(&decrypted, config, args.allow_unknown_signer) {
         return Ok(common::sha256_hex(text.as_bytes()));
     }
 
-    report_signature(&decrypted);
-    print!("{}", decrypted.text);
+    if !args.no_print {
+        print!("{}", decrypted.text);
+    }
 
     if config.clipboard.copy_after_decrypt && !decrypted.text.is_empty() {
         match clipboard.set(&decrypted.text) {
@@ -145,22 +148,5 @@ fn process(
         }
     } else {
         Ok(common::sha256_hex(text.as_bytes()))
-    }
-}
-
-/// Reports signature findings without rejecting the message: `watch` has no
-/// policy flags, so it informs and keeps going.
-fn report_signature(decrypted: &Decrypted) {
-    match &decrypted.signer {
-        None => eprintln!("warning: message is not signed"),
-        Some(signer) if !decrypted.verified => eprintln!(
-            "warning: message signed by unknown key ({})",
-            format_fingerprint(&signer.fingerprint)
-        ),
-        Some(signer) if !signer.trusted => eprintln!(
-            "warning: message signed by untrusted contact '{}'",
-            signer.contact_name.as_deref().unwrap_or("unknown")
-        ),
-        Some(_) => {}
     }
 }

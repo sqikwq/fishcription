@@ -199,6 +199,22 @@ fn contacts_add_list_remove_and_trust() {
         .code(1)
         .stderr(predicate::str::contains("fingerprint mismatch"));
 
+    // A failed pinning attempt must not change the trust state.
+    let listing = env
+        .fish()
+        .args(["contacts", "list"])
+        .output()
+        .expect("list");
+    let listing = String::from_utf8(listing.stdout).expect("utf8");
+    let bob_line = listing
+        .lines()
+        .find(|line| line.starts_with("Bob"))
+        .expect("Bob row");
+    assert!(
+        bob_line.contains("no"),
+        "failed fingerprint pinning changed trust: {listing}"
+    );
+
     // Trusting with the real fingerprint works, spaces and case are ignored.
     let lower = fingerprint.to_ascii_lowercase();
     env.fish()

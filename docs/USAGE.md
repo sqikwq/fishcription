@@ -29,6 +29,8 @@ echo "tajne" | fish encrypt -t bob
 # bez podpisu / wymuszony podpis
 fish encrypt --no-sign -t bob "bez podpisu"
 fish encrypt --sign -t bob "zawsze podpisane"
+# --sign jest domyślne; podpis jest automatycznie odrzucany, jeśli
+# przekroczyłby limit znaków albo wymagał więcej części
 
 # bez kopiowania do schowka (np. do przekierowania)
 fish encrypt -t bob --no-copy "tylko stdout" > wiadomosc.txt
@@ -88,11 +90,20 @@ Pomiar wariantu podpisanego wymaga hasła: bez terminala ustaw
 
 ## Podpisy i zaufanie
 
-- Domyślnie wiadomości są podpisywane (`security.sign_by_default = true`).
+- Domyślnie wiadomości są podpisywane (`security.sign_by_default = true`);
+  podpis jest zdejmowany automatycznie, gdy przekroczyłby limit znaków albo
+  wymagał więcej części.
 - `security.require_known_signer = true` odrzuca wiadomości bez podpisu.
-- Podpis nieznanego klucza powoduje błąd; `fish decrypt --allow-unknown-signer`
-  pozwala go przyjąć (z ostrzeżeniem).
-- Podpis znanego, ale jeszcze niezaufanego kontaktu daje tylko ostrzeżenie.
+- Podpis nieznanego klucza jest odrzucany niezależnie od tej opcji;
+  `fish decrypt --allow-unknown-signer` pozwala go przyjąć (z ostrzeżeniem).
+  `fish watch --allow-unknown-signer` i `fish discord watch
+  --allow-unknown-signer` robią to samo w trybie nasłuchu.
+- Odrzucony podpis (brak podpisu przy wymaganej polityce albo nieznany klucz)
+  oznacza, że `watch`/`discord watch` **nie wypisuje i nie kopiuje** plaintextu,
+  tylko wypisuje ostrzeżenie (dla nieznanego klucza z fingerprintem i podpowiedzią
+  o fladze). Nasłuch działa dalej, a `discord watch` nie cofa kursora.
+- Podpis znanego, ale jeszcze niezaufanego kontaktu daje tylko ostrzeżenie i
+  wiadomość jest dostarczana.
 - `fish decrypt --no-verify` pomija całą weryfikację podpisu.
 
 ## Schowek i automatyczne czyszczenie
@@ -108,7 +119,14 @@ zadanym czasie czyści schowek tylko wtedy, gdy wciąż zawiera ten sam tekst.
 ```sh
 fish watch --once                 # jedna iteracja
 fish watch --interval-ms 500      # pętla (Ctrl+C kończy)
+fish watch --once --no-print      # tylko schowek, bez stdout
+fish watch --allow-unknown-signer # przyjmij podpis nieznanego klucza
 ```
+
+Domyślnie `watch` wypisuje plaintext. `--no-print` wyłącza tylko stdout —
+plaintext nadal trafia do schowka (zgodnie z `clipboard.copy_after_decrypt`).
+`--allow-unknown-signer` poluzowuje wyłącznie przypadek nieznanego klucza;
+podpis niepoprawny nigdy nie jest akceptowany.
 
 ## Discord: token i tożsamość bota
 
@@ -156,6 +174,7 @@ fish discord watch --once         # jeden przebieg
 fish discord watch                # pętla co discord.poll_interval_secs
 fish discord watch --interval 2 --print
 fish discord watch --backfill     # przetwórz też historię sprzed pierwszego uruchomienia
+fish discord watch --allow-unknown-signer
 ```
 
 `watch` odpytuje kanały DM przez REST (`dm_channels` + `messages_after`) i
@@ -172,8 +191,12 @@ użyj `--backfill`.
 Odszyfrowany plaintext trafia do schowka (`clipboard.copy_after_decrypt`, z
 auto-clear), a na stdout tylko z `--print`. Metadane (kanał, autor, fingerprint,
 verified/trusted) idą na stderr. Wiadomość z niepoprawnym podpisem nie jest
-nigdy pokazywana ani kopiowana. Jednocześnie może działać tylko jeden proces
-`watch` na katalog stanu (blokada pliku).
+nigdy pokazywana ani kopiowana. Brak podpisu przy
+`security.require_known_signer = true` oraz podpis nieznanego klucza również
+nie są dostarczane; ostrzeżenie o nieznanym kluczu zawiera fingerprint
+i podpowiedź o `--allow-unknown-signer`. Odrzucenie nie przerywa pętli i nie
+cofa kursora. Jednocześnie może działać tylko jeden proces `watch`
+na katalog stanu (blokada pliku).
 
 ## Środowiska bez pulpitu
 

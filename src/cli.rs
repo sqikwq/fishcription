@@ -191,6 +191,10 @@ pub struct DiscordWatchArgs {
     #[arg(long)]
     pub print: bool,
 
+    /// Accept signatures from keys that are not in the contact list
+    #[arg(long)]
+    pub allow_unknown_signer: bool,
+
     /// Process existing DM history when a channel has no cursor yet
     #[arg(long)]
     pub backfill: bool,
@@ -209,7 +213,8 @@ pub struct SendArgs {
     #[arg(long, conflicts_with = "sign")]
     pub no_sign: bool,
 
-    /// Sign the message even when signing is disabled in the configuration
+    /// Sign the message (default); dropped automatically if it would exceed the
+    /// character limit or require more parts
     #[arg(long)]
     pub sign: bool,
 
@@ -244,7 +249,8 @@ pub struct EncryptArgs {
     #[arg(long, conflicts_with = "sign")]
     pub no_sign: bool,
 
-    /// Sign the message even when signing is disabled in the configuration
+    /// Sign the message (default); dropped automatically if it would exceed the
+    /// character limit or require more parts
     #[arg(long)]
     pub sign: bool,
 
@@ -289,11 +295,11 @@ pub struct CapacityArgs {
     #[arg(short = 't', long = "to", value_name = "NAME")]
     pub to: Option<String>,
 
-    /// Assume the message will be signed
+    /// Estimate the capacity assuming a signed message
     #[arg(long, conflicts_with = "no_sign")]
     pub sign: bool,
 
-    /// Assume the message will not be signed
+    /// Estimate the capacity assuming an unsigned message
     #[arg(long)]
     pub no_sign: bool,
 }
@@ -307,6 +313,14 @@ pub struct WatchArgs {
     /// Process the current inbox once and exit
     #[arg(long)]
     pub once: bool,
+
+    /// Do not print the plaintext; still copy it to the clipboard
+    #[arg(long)]
+    pub no_print: bool,
+
+    /// Accept signatures from keys that are not in the contact list
+    #[arg(long)]
+    pub allow_unknown_signer: bool,
 }
 
 #[derive(Debug, Subcommand)]

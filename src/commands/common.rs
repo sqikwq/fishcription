@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use crate::clipboard;
 use crate::config::Config;
 use crate::crypto::{
-    parse, reassemble, validate_part_lengths, Contact, Contacts, Parsed, PREFIX_MULTI,
+    format_fingerprint, parse, reassemble, validate_part_lengths, Contact, Contacts, Decrypted,
+    Parsed, PREFIX_MULTI,
 };
 use crate::error::Error;
 use crate::paths;
@@ -114,6 +115,80 @@ pub fn sign_requested(no_sign: bool, sign: bool, config: &Config) -> bool {
         true
     } else {
         config.security.sign_by_default
+    }
+}
+
+/// Enforces the signature policy configured for the local device.
+///
+/// `fish decrypt` turns a rejection into a hard error; the watch commands use
+/// [`signature_allows_delivery`] to warn and keep running instead.
+pub fn check_signature(
+    decrypted: &Decrypted,
+    config: &Config,
+    allow_unknown_signer: bool,
+) -> Result<()> {
+    // Tampering is never acceptable: `--allow-unknown-signer` only relaxes the
+    // "key not in the contact list" case.
+    if decrypted.signature_invalid {
+        return Err(Error::InvalidSignature.into());
+    }
+
+    match &decrypted.signer {
+        None => {
+            if config.security.require_known_signer {
+                Err(Error::UnsignedMessageRejected.into())
+            } else {
+                eprintln!("warning: message is not signed");
+                Ok(())
+            }
+        }
+        Some(signer) if decrypted.verified => {
+            if !signer.trusted {
+                eprintln!(
+                    "warning: message signed by untrusted contact '{}'",
+                    signer.contact_name.as_deref().unwrap_or("unknown")
+                );
+            }
+            Ok(())
+        }
+        Some(signer) => {
+            let fingerprint = format_fingerprint(&signer.fingerprint);
+            if allow_unknown_signer {
+                eprintln!("warning: message signed by unknown key ({fingerprint})");
+                Ok(())
+            } else {
+                Err(Error::UnknownSigner { fingerprint }.into())
+            }
+        }
+    }
+}
+
+/// Watch-friendly signature policy: report why a message is rejected and say
+/// whether the plaintext may be delivered. Rejections never stop the loop.
+pub fn signature_allows_delivery(
+    decrypted: &Decrypted,
+    config: &Config,
+    allow_unknown_signer: bool,
+) -> bool {
+    match check_signature(decrypted, config, allow_unknown_signer) {
+        Ok(()) => true,
+        Err(err) => {
+            match err.downcast_ref::<Error>() {
+                Some(Error::UnknownSigner { fingerprint }) => eprintln!(
+                    "warning: message signed by unknown key ({fingerprint}); \
+                     use --allow-unknown-signer to accept it"
+                ),
+                Some(Error::UnsignedMessageRejected) => eprintln!(
+                    "warning: message is not signed; run `fish config set \
+                     security.require_known_signer false` to accept it"
+                ),
+                Some(Error::InvalidSignature) => {
+                    eprintln!("warning: invalid signature: the message may have been modified")
+                }
+                _ => eprintln!("warning: {err:#}"),
+            }
+            false
+        }
     }
 }
 

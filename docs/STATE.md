@@ -1,6 +1,6 @@
 # Stan projektu — fishcryption (handoff)
 
-> Dokument dla nowej sesji bez pamięci kontekstu. Ostatnia aktualizacja: 2026-12-10.
+> Dokument dla nowej sesji bez pamięci kontekstu. Ostatnia aktualizacja: 2026-12-11.
 > Stan kodu: M0 + transport Discord M1 (branch `laptop`). Remote: `git@github.com:sqikwq/fishcription.git`.
 
 ## 1. Cel produktu
@@ -21,7 +21,7 @@ Decyzje: Rust (jeden binarny plik), rPGP 0.22 (MSRV 1.88), Ed25519 + Curve25519,
 ```bash
 cd /home/house/fishcryption
 cargo build                 # binarka: target/debug/fish
-cargo test                  # 139 testów
+cargo test                  # 145 testów
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
 
 export FISH_PASSPHRASE=test               # bez promptu (testy/CI)
@@ -65,9 +65,11 @@ src/
     capacity.rs      estymacja pojemności (binary search, margines 16, sufit 8192)
   commands/          init, keys, contacts, encrypt, send, decrypt, next, capacity, watch,
                      discord (whoami/token/watch), clear_clipboard, config, doctor,
-                     common (kolejki stanu, locki, schowek, kursor discord.json)
+                     common (wspólna polityka podpisu, kolejki stanu, locki, schowek,
+                     kursor discord.json)
 tests/               cli_config, cli_keys, cli_encrypt, cli_capacity, cli_discord,
-                     cli_clear_clipboard, crypto_roundtrip, envelope, clipboard_file
+                     cli_clear_clipboard, crypto_roundtrip, envelope,
+                     envelope_properties (proptest), clipboard_file
                      (+ common: mock serwer HTTP na TcpListener, zero zależności)
 ```
 
@@ -105,11 +107,11 @@ tests/               cli_config, cli_keys, cli_encrypt, cli_capacity, cli_discor
 | `send <name/@name>` | jak `encrypt` + wysyłka tokenów przez DM bota (open_dm → send_message, delay `discord.send_delay_ms`); fallback 50278/50007 do schowka/outbox, `--strict` go wyłącza; bot nie widzi plaintextu |
 | `discord whoami` | id/username/global_name bota; wymaga tokenu |
 | `discord token set/clear` | token ze stdin lub `--token`, zapis 0600; clear usuwa tylko plik |
-| `discord watch` | REST polling DM; przy braku kursora tylko seed najnowszej wiadomości (`seeded ... use --backfill`), historia wyłącznie z `--backfill`; kursor `discord.json`, pomija bota/duplikaty/brak tokenu; plaintext do schowka, na stdout tylko `--print`; `--once`, `--interval`; blokada jednego procesu |
+| `discord watch` | REST polling DM; przy braku kursora tylko seed najnowszej wiadomości (`seeded ... use --backfill`), historia wyłącznie z `--backfill`; kursor `discord.json`, pomija bota/duplikaty/brak tokenu; plaintext do schowka, na stdout tylko `--print`; `--once`, `--interval`, `--allow-unknown-signer`; odrzucony podpis nie trafia do schowka i nie cofa kursora; blokada jednego procesu |
 | `next` | wypisuje + kopiuje kolejną część z `outbox.json`, po ostatniej usuwa plik |
 | `decrypt` | arg → schowek → stdin; zbiera części w `inbox.json` (jedna wiadomość naraz); `--print` nie zmienia bajtów i nie wyłącza kopiowania; auto-clear przez `_clear-clipboard` |
 | `capacity` | estymacja dla odbiorcy; `--sign/--no-sign`; sufit → „at least 8192” |
-| `watch` | nasłuch schowka, `seen.json` (także dla nieudanych treści), `--once`, reaping procesów auto-clear |
+| `watch` | nasłuch schowka, `seen.json` (także dla nieudanych treści), `--once`, `--no-print` (tylko schowek), `--allow-unknown-signer`; odrzucony podpis/nieznany klucz nie trafia do schowka ani stdout |
 | `_clear-clipboard` | `sleep --secs`, czyści tylko gdy SHA-256 schowka == hash; `--hash -` czyta hash ze stdin |
 
 Weryfikacja podpisu rozróżnia: **brak podpisu**, **nieznany klucz** (`--allow-unknown-signer`), **podpis niepoprawny** (`InvalidSignature`, nigdy nie maskowany przez `--allow-unknown-signer`; `watch` nie wypuszcza wtedy plaintextu). `trusted=true` tylko przy `verified=true`.
@@ -152,13 +154,21 @@ inbox/outbox oraz osobną blokadę `.discord-watch.lock` dla `discord watch`.
 ## 8. Weryfikacja (dowody)
 
 - `cargo fmt --check` — OK; `cargo clippy --all-targets -- -D warnings` — czysto.
-- `cargo test --no-fail-fast` — **139 testów, 0 failed** (61 lib + 78 integracyjne:
-  cli_capacity 3, cli_clear_clipboard 2, cli_config 11, cli_discord 17,
-  cli_encrypt 26, cli_keys 9, clipboard_file 3, crypto_roundtrip 4, envelope 3).
+- `cargo test --no-fail-fast` — **145 testów, 0 failed** (60 lib + 85 integracyjne:
+  cli_capacity 3, cli_clear_clipboard 2, cli_config 11, cli_discord 18,
+  cli_encrypt 30, cli_keys 9, clipboard_file 3, crypto_roundtrip 4, envelope 3,
+  envelope_properties 2).
 - Discord testy bez sieci: `tests/common::MockDiscord` to prosty serwer HTTP na
   `TcpListener` (bez nowych zależności); `send` sprawdza wysyłkę wszystkich części
   i fallback 50278, `discord watch` — odszyfrowanie do schowka, kursor, pomijanie
   bota i brak powtórzeń.
+- `envelope_properties` (proptest): losowe bajty i limity 120–2000 → każdy token
+  ≤ limitu, `reassemble` odtwarza dokładne bajty, >1 części gdy trzeba; limity
+  poniżej minimum → `MessageTooSmall`.
+- Wspólna polityka podpisu (`commands::common::check_signature`) pokryta testami:
+  odrzucenie unsigned/nieznanego klucza, `--allow-unknown-signer`, zły
+  fingerprint przy `contacts trust`, podmiana klucza (`verified=true` ale
+  `trusted=false` + ostrzeżenie), poprawny pinning → `trusted=true`.
 - Smoke end-to-end: roundtrip PL/emoji bajt-w-bajt; 5000 B → 4 części ≤ 2000; scalanie w odwrotnej kolejności; obcięta część → exit 1 i brak wpisu w inboxie; `next` wydaje różne części; uprawnienia 600; `capacity` 1337 znaków przy limicie 2000.
 - Brak sekretów/`target/` w gicie; `README.md` nietknięty.
 
@@ -167,7 +177,8 @@ inbox/outbox oraz osobną blokadę `.discord-watch.lock` dla `discord watch`.
 1. **Schowek `arboard` nietestowany end-to-end** — środowisko bez `DISPLAY`/`WAYLAND_DISPLAY`; testy używają `FISH_CLIPBOARD_FILE`.
 2. **`inbox.json` = jedna oczekująca wiadomość** — część innego `id` zastępuje kolekcję.
 3. **`capacity` to estymacja** (kompresja, zmienna długość MPI; margines 16, sufit 8192).
-4. **`--sign` może zostać zdjęty** na rzecz mniejszej liczby części — zgodne z wymaganiem, ale warto doprecyzować w `--help`.
+4. **`--sign` może zostać zdjęty** na rzecz mniejszej liczby części lub limitu
+   znaków — zgodne z wymaganiem; `--help` opisuje to wprost.
 5. **Auto-clear**: proces potomny odporny na zmianę schowka (hash), ale brak gwarancji przy zabiciu procesu.
 6. **Blokady `flock` są doradcze** — chronią procesy `fish`, nie zewnętrzne edytory plików.
 7. **Discord: polling zamiast gateway** — `discord watch` odpytuje REST co
@@ -185,6 +196,10 @@ inbox/outbox oraz osobną blokadę `.discord-watch.lock` dla `discord watch`.
     najnowszą wiadomością i nie odbiera starszej historii bez jawnego
     `--backfill`; to celowe, żeby stara korespondencja nie trafiała do schowka
     automatycznie.
+12. **Watch jest domyślnie restrykcyjny** — `watch`/`discord watch` odrzucają
+    podpis nieznanego klucza, a przy `security.require_known_signer = true`
+    także brak podpisu; trzeba świadomie użyć `--allow-unknown-signer` (dla
+    nieznanego klucza) albo poluzować konfigurację (dla braku podpisu).
 
 ## 10. Następne kroki (M1+)
 
@@ -193,8 +208,14 @@ inbox/outbox oraz osobną blokadę `.discord-watch.lock` dla `discord watch`.
    Kolejne kroki M1: keyring, paginacja potwierdzona na prawdziwym API,
    ewentualny gateway/websocket, potwierdzenie odbioru (read receipts).
 2. **Pakowanie**: `cargo install --path .`, release build, `.deb`/AUR, uzupełnienie `README` (użytkownik zabronił modyfikować obecny `README.md` — najpierw zapytać).
-3. **UX**: potwierdzenie `--sign` w helpie, ewentualny `--no-print` dla `watch`, wiele oczekujących wiadomości w inboxie.
-4. **Bezpieczeństwo**: opcjonalny replay-protection (timestamp w podpisanym plaintextcie), pinning fingerprintów przy każdej weryfikacji, testy property-based limitu znaków.
+3. **UX — zrobione**: doprecyzowane helpty `--sign`/`--no-sign`, `--no-print`
+   dla `watch`, wspólna polityka podpisu dla `decrypt`/`watch`/`discord watch`.
+   Pozostaje: wiele oczekujących wiadomości w inboxie, dalsze porządki w helpach.
+4. **Bezpieczeństwo — zrobione**: pinning fingerprintów przy `contacts trust`
+   i weryfikacji (testy złego fingerprintu, podmiany klucza i trustu),
+   property-based testy limitu znaków koperty. Pozostaje: opcjonalny
+   replay-protection (timestamp w podpisanym plaintextcie), ewentualny keyring,
+   twardy pinning przy każdej weryfikacji.
 
 ## 11. Zasady pracy (z `AGENTS.md`)
 

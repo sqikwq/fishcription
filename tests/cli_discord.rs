@@ -723,6 +723,73 @@ fn discord_watch_can_print_the_plaintext() {
 }
 
 #[test]
+fn discord_watch_rejects_unknown_signers_unless_allowed() {
+    let mut receiver = User::new();
+    receiver.init("Bob");
+    let sender = User::new();
+    sender.init("Carol");
+    sender.add_contact("Bob", &receiver);
+
+    let encrypted = sender.run(&["encrypt", "-t", "Bob", "from carol", "--no-copy"]);
+    assert!(encrypted.status.success(), "encrypt failed");
+    let token = String::from_utf8(encrypted.stdout)
+        .expect("utf8")
+        .lines()
+        .next()
+        .expect("token")
+        .to_string();
+
+    let mock = watch_mock(token, "user-1", "Carol");
+    enable_discord(&mut receiver, &mock);
+
+    let output = receiver.run(&["discord", "watch", "--once", "--backfill"]);
+    assert!(
+        output.status.success(),
+        "watch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receiver.clipboard_file).unwrap_or_default(),
+        "",
+        "unknown signer was delivered"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown key"), "missing warning: {stderr}");
+    assert!(
+        stderr.contains("--allow-unknown-signer"),
+        "missing flag hint: {stderr}"
+    );
+
+    let cursor: Value = serde_json::from_str(
+        &std::fs::read_to_string(receiver.state_file("discord.json")).expect("cursor"),
+    )
+    .expect("cursor json");
+    assert_eq!(
+        cursor["channels"]["dm-1"], "100",
+        "rejection must still advance the cursor"
+    );
+
+    // Reset the cursor and retry with the explicit override.
+    fs::remove_file(receiver.state_file("discord.json")).expect("reset cursor");
+    let output = receiver.run(&[
+        "discord",
+        "watch",
+        "--once",
+        "--backfill",
+        "--allow-unknown-signer",
+    ]);
+    assert!(
+        output.status.success(),
+        "watch with override failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&receiver.clipboard_file).expect("clipboard"),
+        "from carol"
+    );
+}
+
+#[test]
 fn discord_watch_never_delivers_invalid_signatures() {
     let mut receiver = User::new();
     receiver.init("Bob");

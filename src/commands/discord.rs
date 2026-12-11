@@ -95,6 +95,7 @@ pub fn watch(args: DiscordWatchArgs) -> Result<()> {
         passphrase: &passphrase,
         config: &config,
         print: args.print,
+        allow_unknown_signer: args.allow_unknown_signer,
         backfill: args.backfill,
         helpers: &mut helpers,
     };
@@ -121,6 +122,7 @@ struct Watcher<'a> {
     passphrase: &'a Password,
     config: &'a Config,
     print: bool,
+    allow_unknown_signer: bool,
     backfill: bool,
     helpers: &'a mut Vec<Child>,
 }
@@ -215,11 +217,9 @@ impl Watcher<'_> {
             common::clear_inbox()?;
         }
 
-        if !deliverable(&decrypted) {
-            eprintln!(
-                "warning: invalid signature in message {} from {}; plaintext discarded",
-                message.id, message.author.username
-            );
+        // Rejected signatures never deliver plaintext and never rewind the
+        // cursor; the caller advances it after `handle` returns.
+        if !common::signature_allows_delivery(&decrypted, self.config, self.allow_unknown_signer) {
             return Ok(());
         }
 
@@ -260,11 +260,6 @@ impl Watcher<'_> {
 
         Ok(())
     }
-}
-
-/// A message whose signature is invalid is never shown or copied.
-fn deliverable(decrypted: &Decrypted) -> bool {
-    !decrypted.signature_invalid
 }
 
 fn report_metadata(message: &Message, decrypted: &Decrypted) {
@@ -321,26 +316,6 @@ impl Drop for WatchLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::SignerInfo;
-
-    fn decrypted(signature_invalid: bool) -> Decrypted {
-        Decrypted {
-            text: "secret".to_string(),
-            signer: Some(SignerInfo {
-                fingerprint: "abcd".to_string(),
-                contact_name: Some("Alice".to_string()),
-                trusted: true,
-            }),
-            verified: true,
-            signature_invalid,
-        }
-    }
-
-    #[test]
-    fn invalid_signatures_are_never_delivered() {
-        assert!(!deliverable(&decrypted(true)));
-        assert!(deliverable(&decrypted(false)));
-    }
 
     #[test]
     fn snowflake_order_is_numeric() {

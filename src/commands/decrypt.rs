@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::cli::DecryptArgs;
 use crate::clipboard;
 use crate::config::Config;
-use crate::crypto::{decrypt, format_fingerprint, resolve_passphrase, Decrypted, Identity};
+use crate::crypto::{decrypt, resolve_passphrase, Identity};
 use crate::error::Error;
 
 use super::common::{self, Deposit};
@@ -57,52 +57,10 @@ pub fn run(args: DecryptArgs) -> Result<()> {
     }
 
     if !args.no_verify {
-        check_signature(&decrypted, &config, args.allow_unknown_signer)?;
+        common::check_signature(&decrypted, &config, args.allow_unknown_signer)?;
     }
 
     deliver(&decrypted.text, &config, &args)
-}
-
-/// Enforces the signature policy configured for the local device.
-fn check_signature(
-    decrypted: &Decrypted,
-    config: &Config,
-    allow_unknown_signer: bool,
-) -> Result<()> {
-    // Tampering is never acceptable: `--allow-unknown-signer` only relaxes the
-    // "key not in the contact list" case.
-    if decrypted.signature_invalid {
-        return Err(Error::InvalidSignature.into());
-    }
-
-    match &decrypted.signer {
-        None => {
-            if config.security.require_known_signer {
-                Err(Error::UnsignedMessageRejected.into())
-            } else {
-                eprintln!("warning: message is not signed");
-                Ok(())
-            }
-        }
-        Some(signer) if decrypted.verified => {
-            if !signer.trusted {
-                eprintln!(
-                    "warning: message signed by untrusted contact '{}'",
-                    signer.contact_name.as_deref().unwrap_or("unknown")
-                );
-            }
-            Ok(())
-        }
-        Some(signer) => {
-            let fingerprint = format_fingerprint(&signer.fingerprint);
-            if allow_unknown_signer {
-                eprintln!("warning: message signed by unknown key ({fingerprint})");
-                Ok(())
-            } else {
-                Err(Error::UnknownSigner { fingerprint }.into())
-            }
-        }
-    }
 }
 
 /// Prints the plaintext and/or copies it to the clipboard (with auto-clear).
